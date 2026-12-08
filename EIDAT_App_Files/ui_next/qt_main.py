@@ -5083,7 +5083,8 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         self.btn_metric_plot_source.setCheckable(True)
         self.btn_metric_plot_source.setChecked(False)
         self.btn_metric_plot_source.setToolTip(
-            "Off: current aggregate TD Metrics Calc data. On: one point per sequence from the sequence-level cache."
+            "Off: one point per SN (sequences at the same run condition are averaged together). "
+            "On: one dot per sequence, clustered at each SN, plus a bar marking that SN's mean across its sequences."
         )
         self.btn_metric_plot_source.clicked.connect(lambda *_: self._refresh_stats_preview())
         metrics_layout.addWidget(self.btn_metric_plot_source)
@@ -14250,6 +14251,67 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         out.sort(key=lambda row: (float(row.get("x") or 0.0), str(row.get("observation_id") or "").lower()))
         return out
 
+    @staticmethod
+    def _metric_sequence_mean_points(points: list[dict]) -> list[dict]:
+        """Per-serial mean of sequence-level metric points (serials with 2+ sequences only)."""
+        grouped: dict[str, list[dict]] = {}
+        for point in points or []:
+            if not isinstance(point, dict):
+                continue
+            sn = str(point.get("serial") or "").strip()
+            if sn:
+                grouped.setdefault(sn, []).append(point)
+        out: list[dict] = []
+        for sn, rows in grouped.items():
+            if len(rows) < 2:
+                continue
+            xs = [float(row.get("x") or 0.0) for row in rows]
+            ys = [float(row.get("y") or 0.0) for row in rows]
+            out.append(
+                {
+                    "x": float(sum(xs) / len(xs)),
+                    "y": float(sum(ys) / len(ys)),
+                    "serial": sn,
+                    "count": len(rows),
+                }
+            )
+        out.sort(key=lambda row: float(row.get("x") or 0.0))
+        return out
+
+    def _plot_metric_sequence_means(
+        self,
+        axes,
+        points: list[dict],
+        *,
+        metric_source: object,
+        color: object = None,
+        label: str = "",
+    ) -> None:
+        """
+        In "View All Sequences" mode, mark each serial's mean across its sequence points
+        with a horizontal bar centred on the serial, so the individual dots cluster around it.
+        """
+        all_sequences = getattr(be, "TD_METRIC_PLOT_SOURCE_ALL_SEQUENCES", "all_sequences")
+        if str(metric_source or "").strip().lower() != all_sequences:
+            return
+        means = self._metric_sequence_mean_points(points)
+        if not means:
+            return
+        try:
+            axes.plot(
+                [float(row.get("x") or 0.0) for row in means],
+                [float(row.get("y") or 0.0) for row in means],
+                linestyle="",
+                marker="_",
+                markersize=20,
+                markeredgewidth=2.4,
+                color=color,
+                label=(f"{label} (sequence mean)" if label else "sequence mean"),
+                zorder=4.5,
+            )
+        except Exception:
+            pass
+
     def _curve_trace_label(self, run_name: str, curve_row: dict, *, multi_run: bool) -> str:
         serial = _td_plot_serial_label(curve_row) or "SN"
         program_title = str(curve_row.get("program_title") or "").strip()
@@ -16476,6 +16538,13 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                                 alpha=0.88,
                                 label=label,
                             )[0]
+                            self._plot_metric_sequence_means(
+                                self._axes,
+                                points,
+                                metric_source=metric_source,
+                                color=line.get_color(),
+                                label=label,
+                            )
                         bound = {}
                         for raw_name in bound_raw_names:
                             candidate = dict(metric_bounds.get(str(raw_name)) or {})
@@ -22013,13 +22082,20 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                             points = self._metric_points_for_serial_labels(series, labels)
                             if not points:
                                 continue
-                            ax.plot(
+                            seq_line = ax.plot(
                                 [float(p.get("x") or 0.0) for p in points],
                                 [float(p.get("y") or 0.0) for p in points],
                                 linestyle="",
                                 marker="o",
                                 markersize=5.0,
                                 alpha=0.88,
+                                label=(f"{run}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
+                            )[0]
+                            self._plot_metric_sequence_means(
+                                ax,
+                                points,
+                                metric_source=metric_source,
+                                color=seq_line.get_color(),
                                 label=(f"{run}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
                             )
                         bound = dict(metric_bounds.get(str(y_col)) or {})
@@ -22909,13 +22985,20 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                             if not points:
                                 continue
                             plotted_any = True
-                            ax.plot(
+                            seq_line = ax.plot(
                                 [float(point.get("x") or 0.0) for point in points],
                                 [float(point.get("y") or 0.0) for point in points],
                                 linestyle="",
                                 marker="o",
                                 markersize=5.0,
                                 alpha=0.88,
+                                label=(f"{run_name}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
+                            )[0]
+                            self._plot_metric_sequence_means(
+                                ax,
+                                points,
+                                metric_source=metric_source,
+                                color=seq_line.get_color(),
                                 label=(f"{run_name}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
                             )
                         self._plot_metric_bound_lines(ax, dict(metric_bounds.get(str(y_col)) or {}))
@@ -24017,13 +24100,20 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                             if not points:
                                 continue
                             plotted_any = True
-                            ax.plot(
+                            seq_line = ax.plot(
                                 [float(point.get("x") or 0.0) for point in points],
                                 [float(point.get("y") or 0.0) for point in points],
                                 linestyle="",
                                 marker="o",
                                 markersize=5.0,
                                 alpha=0.88,
+                                label=(f"{run_name}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
+                            )[0]
+                            self._plot_metric_sequence_means(
+                                ax,
+                                points,
+                                metric_source=metric_source,
+                                color=seq_line.get_color(),
                                 label=(f"{run_name}.{y_col}.{stat}" if multi_run else f"{y_col}.{stat}"),
                             )
                         self._plot_metric_bound_lines(ax, dict(metric_bounds.get(str(y_col)) or {}))
@@ -24394,13 +24484,20 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                             if not points:
                                 continue
                             plotted_any = True
-                            ax.plot(
+                            seq_line = ax.plot(
                                 [float(point.get("x") or 0.0) for point in points],
                                 [float(point.get("y") or 0.0) for point in points],
                                 linestyle="",
                                 marker="o",
                                 markersize=5.0,
                                 alpha=0.88,
+                                label=(f"{run}.{display_y_col}.{stat}" if multi_run else f"{display_y_col}.{stat}"),
+                            )[0]
+                            self._plot_metric_sequence_means(
+                                ax,
+                                points,
+                                metric_source=metric_source,
+                                color=seq_line.get_color(),
                                 label=(f"{run}.{display_y_col}.{stat}" if multi_run else f"{display_y_col}.{stat}"),
                             )
                         bound = {}

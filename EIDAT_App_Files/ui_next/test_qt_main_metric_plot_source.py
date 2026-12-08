@@ -599,6 +599,77 @@ class TestQtMainMetricPlotSource(unittest.TestCase):
             if tmpdir:
                 shutil.rmtree(str(tmpdir), ignore_errors=True)
 
+    def _plot_condition_metrics_for_source(self, window, metric_source: str) -> "_DummyAxes":
+        window._db_path = Path(window._test_tmpdir) / "cache.sqlite3" if getattr(window, "_test_tmpdir", "") else Path("cache.sqlite3")
+        window._plot_ready = True
+        window._figure = _DummyFigure()
+        window._axes = _DummyAxes()
+        window._canvas = _DummyCanvas()
+        self._ensure_selected_item(window.list_stats, "Mean")
+        self._ensure_selected_item(window.list_y_metrics, "Pressure")
+        selection = {"mode": "condition", "id": "condition:250", "run_name": "250 psia", "member_runs": ["250 psia"]}
+        rows = [
+            {"serial": "SN-001", "value_num": 1.0, "observation_id": "a", "source_run_name": "Seq-1"},
+            {"serial": "SN-001", "value_num": 2.0, "observation_id": "b", "source_run_name": "Seq-2"},
+            {"serial": "SN-001", "value_num": 6.0, "observation_id": "c", "source_run_name": "Seq-3"},
+            {"serial": "SN-002", "value_num": 4.0, "observation_id": "d", "source_run_name": "Seq-1"},
+        ]
+        with patch.object(window, "_current_run_selection", return_value=selection), patch.object(
+            window, "_current_run_selections", return_value=[selection]
+        ), patch.object(window, "_current_member_runs", return_value=["250 psia"]), patch.object(
+            window, "_ensure_main_axes", return_value=None
+        ), patch.object(
+            window, "_active_serial_rows", return_value=[{"serial": "SN-001"}, {"serial": "SN-002"}]
+        ), patch.object(window, "_metric_bounds_for_run", return_value={}), patch.object(
+            window, "_compose_run_title", return_value="Metric Plot"
+        ), patch.object(window, "_apply_metric_program_segments", return_value=None), patch.object(
+            window, "_apply_interactive_legend_policy", return_value=[]
+        ), patch.object(window, "_apply_plot_view_bands_to_axes", return_value=None), patch.object(
+            window, "_refresh_plot_note", return_value=None
+        ), patch.object(window, "_capture_main_plot_base_view", return_value=None), patch.object(
+            window, "_update_perf_primary_equation_banner", return_value=None
+        ), patch.object(window, "_refresh_stats_preview", return_value=None), patch.object(
+            window, "_load_metric_series_for_selection", return_value=rows
+        ), patch("ui_next.qt_main.QtWidgets.QMessageBox.information"):
+            window._set_metric_plot_source(metric_source)
+            window._plot_metrics()
+        return window._axes
+
+    def test_plot_metrics_all_sequences_adds_per_serial_sequence_mean(self) -> None:
+        window = self._make_window()
+        try:
+            axes = self._plot_condition_metrics_for_source(window, "all_sequences")
+            self.assertEqual(len(axes.plot_calls), 2)
+            dot_args, dot_kwargs = axes.plot_calls[0]
+            mean_args, mean_kwargs = axes.plot_calls[1]
+            # One dot per sequence, clustered around each serial's tick (SN-001 at 0, SN-002 at 1).
+            self.assertEqual(len(dot_args[0]), 4)
+            self.assertEqual(sorted(dot_args[1]), [1.0, 2.0, 4.0, 6.0])
+            self.assertTrue(all(abs(float(x)) < 0.5 for x in dot_args[0][:3]))
+            # Mean marker only for the serial with several sequences, centred on its tick.
+            self.assertEqual(str(mean_kwargs.get("label") or ""), f"{dot_kwargs.get('label')} (sequence mean)")
+            self.assertEqual(len(mean_args[0]), 1)
+            self.assertAlmostEqual(float(mean_args[0][0]), 0.0)
+            self.assertAlmostEqual(float(mean_args[1][0]), 3.0)
+        finally:
+            window.close()
+            tmpdir = getattr(window, "_test_tmpdir", "")
+            if tmpdir:
+                shutil.rmtree(str(tmpdir), ignore_errors=True)
+
+    def test_plot_metrics_aggregate_source_has_no_sequence_mean_marker(self) -> None:
+        window = self._make_window()
+        try:
+            axes = self._plot_condition_metrics_for_source(window, "aggregate")
+            labels = [str(kwargs.get("label") or "") for _, kwargs in axes.plot_calls]
+            self.assertEqual(len(labels), 1)
+            self.assertNotIn("sequence mean", labels[0])
+        finally:
+            window.close()
+            tmpdir = getattr(window, "_test_tmpdir", "")
+            if tmpdir:
+                shutil.rmtree(str(tmpdir), ignore_errors=True)
+
     def test_open_selected_auto_plot_restores_metric_source(self) -> None:
         window = self._make_window()
         try:
