@@ -4683,6 +4683,183 @@ class ImplementationTrendDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Save All Auto-Plots", str(exc))
 
 
+def _td_plot_export_payload_from_axes(ax: object, *, fallback_title: str = "") -> dict[str, object] | None:
+    """
+    Collect the data drawn on a matplotlib axes (2D or 3D) for Excel export.
+
+    Lines and scatter collections become series named by their legend label (or the
+    `gid` a renderer assigned). Unlabeled decorations - guide lines, highlight markers,
+    filled bands - are left out. On categorical axes (serial numbers on the X ticks)
+    each point also carries the tick text it sits on.
+    """
+    if ax is None:
+        return None
+
+    def _floats(values: object) -> list[float]:
+        out: list[float] = []
+        try:
+            iterator = list(values)  # type: ignore[arg-type]
+        except Exception:
+            return out
+        for value in iterator:
+            try:
+                number = float(value)
+            except Exception:
+                number = float("nan")
+            out.append(number)
+        return out
+
+    def _name(artist: object) -> str:
+        try:
+            label = str(artist.get_label() or "").strip()  # type: ignore[attr-defined]
+        except Exception:
+            label = ""
+        if label and not label.startswith("_"):
+            return label
+        try:
+            gid = str(artist.get_gid() or "").strip()  # type: ignore[attr-defined]
+        except Exception:
+            gid = ""
+        return gid
+
+    tick_text_by_loc: list[tuple[float, str]] = []
+    try:
+        locs = [float(value) for value in ax.get_xticks()]  # type: ignore[attr-defined]
+        texts = [str(item.get_text() or "").strip() for item in ax.get_xticklabels()]  # type: ignore[attr-defined]
+        pairs = [(loc, text) for loc, text in zip(locs, texts) if text]
+
+        def _is_number(text: str) -> bool:
+            try:
+                float(text.replace("\u2212", "-"))
+                return True
+            except Exception:
+                return False
+
+        if pairs and any(not _is_number(text) for _loc, text in pairs):
+            tick_text_by_loc = pairs
+    except Exception:
+        tick_text_by_loc = []
+
+    def _x_text(xs: list[float]) -> list[str]:
+        if not tick_text_by_loc:
+            return []
+        out: list[str] = []
+        for x_val in xs:
+            best_text = ""
+            best_dist = 0.5
+            if math.isfinite(x_val):
+                for loc, text in tick_text_by_loc:
+                    dist = abs(x_val - loc)
+                    if dist <= best_dist:
+                        best_dist = dist
+                        best_text = text
+            out.append(best_text)
+        return out
+
+    try:
+        data_transform = ax.transData  # type: ignore[attr-defined]
+    except Exception:
+        data_transform = None
+
+    series: list[dict[str, object]] = []
+    try:
+        lines = list(ax.get_lines())  # type: ignore[attr-defined]
+    except Exception:
+        lines = []
+    for line in lines:
+        name = _name(line)
+        if not name:
+            continue
+        zs: list[float] | None = None
+        try:
+            if hasattr(line, "get_data_3d"):
+                x_raw, y_raw, z_raw = line.get_data_3d()
+                zs = _floats(z_raw)
+            else:
+                x_raw, y_raw = line.get_xdata(orig=True), line.get_ydata(orig=True)
+        except Exception:
+            continue
+        xs, ys = _floats(x_raw), _floats(y_raw)
+        if not xs or not ys:
+            continue
+        try:
+            # axhline / axvline style guides live in axes coordinates on one axis.
+            if zs is None and data_transform is not None and line.get_transform() != data_transform:
+                if len(xs) == 2 and len(set(ys)) == 1:
+                    xs = [float("nan"), float("nan")]
+                elif len(ys) == 2 and len(set(xs)) == 1:
+                    ys = [float("nan"), float("nan")]
+        except Exception:
+            pass
+        try:
+            has_marker_only = str(line.get_linestyle() or "").strip().lower() in {"", "none", " "}
+        except Exception:
+            has_marker_only = False
+        series.append(
+            {
+                "label": name,
+                "kind": "points" if has_marker_only else "line",
+                "x": xs,
+                "y": ys,
+                "z": zs,
+                "x_text": _x_text(xs),
+            }
+        )
+    try:
+        collections = list(ax.collections)  # type: ignore[attr-defined]
+    except Exception:
+        collections = []
+    for collection in collections:
+        name = _name(collection)
+        if not name:
+            continue
+        xs: list[float] = []
+        ys: list[float] = []
+        zs = None
+        try:
+            offsets3d = getattr(collection, "_offsets3d", None)
+            if offsets3d is not None:
+                xs, ys, zs = _floats(offsets3d[0]), _floats(offsets3d[1]), _floats(offsets3d[2])
+            elif hasattr(collection, "get_offsets"):
+                offsets = collection.get_offsets()
+                xs = _floats([row[0] for row in offsets])
+                ys = _floats([row[1] for row in offsets])
+        except Exception:
+            continue
+        if not xs or not ys:
+            continue
+        series.append({"label": name, "kind": "points", "x": xs, "y": ys, "z": zs, "x_text": _x_text(xs)})
+    if not series:
+        return None
+
+    def _text(getter: str) -> str:
+        try:
+            return str(getattr(ax, getter)() or "").strip()
+        except Exception:
+            return ""
+
+    return {
+        "title": " ".join(_text("get_title").split()) or str(fallback_title or "").strip(),
+        "x_label": _text("get_xlabel"),
+        "y_label": _text("get_ylabel"),
+        "z_label": _text("get_zlabel") if hasattr(ax, "get_zlabel") else "",
+        "series": series,
+    }
+
+
+def _td_plot_export_payloads_from_figure(figure: object, *, fallback_title: str = "") -> list[dict[str, object]]:
+    payloads: list[dict[str, object]] = []
+    try:
+        axes_list = list(getattr(figure, "axes", None) or [])
+    except Exception:
+        axes_list = []
+    for ax in axes_list:
+        payload = _td_plot_export_payload_from_axes(ax, fallback_title=fallback_title)
+        if payload is not None:
+            payloads.append(payload)
+    return payloads
+
+
 class TestDataTrendDialog(QtWidgets.QDialog):
     def __init__(self, project_dir: Path, workbook_path: Path, parent=None):
         super().__init__(parent)
@@ -5675,14 +5852,14 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         self.btn_zone_zoom.setToolTip("Magnify zones: click-drag a rectangle on the plot to zoom to that area")
         self.btn_add_auto_plot.setToolTip("Save the current plot as an Auto-Graph snapshot in the project folder")
         self.btn_save_plot_pdf.setToolTip("Save the current plot as a PDF")
-        self.btn_export_life_metrics_excel.setToolTip("Export the current Life Metrics plot snapshot to Excel")
+        self.btn_export_life_metrics_excel.setToolTip("Export the data behind the current plot to an Excel workbook")
         self.btn_zoom_out.setToolTip("Zoom out (mouse wheel also works)")
         self.btn_zoom_in.setToolTip("Zoom in (mouse wheel also works)")
         self.btn_zoom_reset.setToolTip("Reset zoom to the default view")
         self.btn_expand_plot.setToolTip("Open a larger popup for zooming/panning")
         self.btn_add_auto_plot.clicked.connect(self._add_current_plot_to_autoplots)
         self.btn_save_plot_pdf.clicked.connect(self._save_plot_pdf)
-        self.btn_export_life_metrics_excel.clicked.connect(self._export_life_metrics_plot_to_excel)
+        self.btn_export_life_metrics_excel.clicked.connect(self._export_current_plot_to_excel)
         self.btn_zoom_out.clicked.connect(lambda: self._zoom_main_plot(1.25))
         self.btn_zoom_in.clicked.connect(lambda: self._zoom_main_plot(0.8))
         self.btn_zoom_reset.clicked.connect(self._reset_main_plot_zoom)
@@ -7872,12 +8049,13 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         plot_mode = str(plot_def.get("mode") or "").strip().lower()
         snapshot = getattr(self, "_last_life_metrics_excel_snapshot", None)
         snapshot_ready = isinstance(snapshot, dict) and bool(snapshot.get("traces"))
+        # Life Metrics exports its richer snapshot; every other plot exports what is drawn.
+        plot_exportable = snapshot_ready if plot_mode == "life_metrics" else bool(plot_mode)
         button.setEnabled(
             bool(
                 self._plot_ready
                 and getattr(self, "_db_path", None)
-                and plot_mode == "life_metrics"
-                and snapshot_ready
+                and plot_exportable
                 and not export_busy
             )
         )
@@ -18408,7 +18586,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 x2s = [p[1] for p in pts]
                 ys = [p[2] for p in pts]
                 try:
-                    ax.scatter(x1s, x2s, ys, s=10, alpha=0.18, color="#64748b")
+                    ax.scatter(x1s, x2s, ys, s=10, alpha=0.18, color="#64748b", gid=(_td_plot_serial_label(sn) or str(sn)))
                     if not use_cached_condition_means and len(pts) >= 2:
                         ax.plot(x1s, x2s, ys, linewidth=0.8, alpha=0.14, color="#64748b")
                 except Exception:
@@ -18521,11 +18699,11 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 ys = [p[1] for p in pts]
                 try:
                     if use_cached_condition_means:
-                        ax.scatter(xs, ys, s=12, alpha=0.22, color="#64748b")
+                        ax.scatter(xs, ys, s=12, alpha=0.22, color="#64748b", gid=(_td_plot_serial_label(sn) or str(sn)))
                     else:
                         if len(pts) < 2:
                             continue
-                        ax.plot(xs, ys, linewidth=0.9, alpha=0.14, color="#64748b")
+                        ax.plot(xs, ys, linewidth=0.9, alpha=0.14, color="#64748b", gid=(_td_plot_serial_label(sn) or str(sn)))
                 except Exception:
                     continue
 
@@ -19425,6 +19603,112 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 heading="Export Plot to Excel",
             ),
         )
+
+    def _write_plot_payloads_to_excel(
+        self,
+        payloads: Sequence[Mapping[str, object]] | None,
+        *,
+        default_name: str,
+        heading: str = "Export Plot to Excel",
+    ) -> dict[str, object] | None:
+        plots = [dict(item) for item in (payloads or []) if isinstance(item, Mapping)]
+        if not plots:
+            QtWidgets.QMessageBox.information(self, heading, "There is no plotted data to export.")
+            return None
+        base_dir = Path(getattr(self, "_project_dir", Path.cwd())).expanduser()
+        slug = _td_auto_plot_slug(default_name, fallback="plot_data")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            heading,
+            str(base_dir / f"{slug}.xlsx"),
+            "Excel Workbook (*.xlsx)",
+        )
+        if not path:
+            return None
+        try:
+            result = be.td_export_plot_data_workbook(Path(path), plots)
+        except PermissionError:
+            QtWidgets.QMessageBox.warning(
+                self, heading, "That workbook is open in Excel. Close it and export again."
+            )
+            return None
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, heading, str(exc))
+            return None
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            heading,
+            f"Exported {int(result.get('plot_count') or 0)} plot(s), "
+            f"{int(result.get('series_count') or 0)} series, "
+            f"{int(result.get('point_count') or 0)} points to:\n\n{result.get('path')}\n\nOpen it now?",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+            try:
+                be.open_path(Path(str(result.get("path") or "")))
+            except Exception:
+                pass
+        return dict(result)
+
+    def _export_current_plot_to_excel(self) -> None:
+        plot_def = dict(getattr(self, "_last_plot_def", {}) or {})
+        if str(plot_def.get("mode") or "").strip().lower() == "life_metrics":
+            self._export_life_metrics_plot_to_excel()
+            return
+        figure = getattr(self, "_figure", None)
+        if not self._plot_ready or figure is None:
+            return
+        payloads = _td_plot_export_payloads_from_figure(figure)
+        title = str((payloads[0].get("title") if payloads else "") or plot_def.get("mode") or "plot")
+        self._write_plot_payloads_to_excel(payloads, default_name=title)
+
+    def _export_auto_graph_files_excel(
+        self,
+        graph_files: Sequence[Mapping[str, object]] | None,
+    ) -> dict[str, object] | None:
+        """Export the data behind every plot of the given saved graph files into one workbook."""
+        normalized_files = [
+            normalized
+            for normalized in (
+                self._normalize_auto_graph_file(item if isinstance(item, Mapping) else None)
+                for item in (graph_files or [])
+            )
+            if normalized is not None
+        ]
+        if not normalized_files or not self._plot_ready or not self._db_path:
+            return None
+        payloads: list[dict[str, object]] = []
+        failures: list[str] = []
+        for graph_file in normalized_files:
+            file_name = str(graph_file.get("name") or "").strip()
+            for plot_entry in self._auto_graph_file_plot_entries(graph_file):
+                plot_name = str((plot_entry or {}).get("name") or "").strip() or file_name
+                try:
+                    fig, _warning_text = self._render_auto_graph_plot_figure(graph_file, plot_entry)
+                except Exception as exc:
+                    failures.append(f"{plot_name}: {exc}")
+                    continue
+                found = _td_plot_export_payloads_from_figure(fig, fallback_title=plot_name)
+                if not found:
+                    failures.append(f"{plot_name}: no plotted data")
+                for payload in found:
+                    if plot_name and plot_name.casefold() not in str(payload.get("title") or "").casefold():
+                        payload["title"] = f"{plot_name} - {payload.get('title')}" if payload.get("title") else plot_name
+                    payloads.append(payload)
+        default_name = (
+            str(normalized_files[0].get("name") or "saved_graph")
+            if len(normalized_files) == 1
+            else "saved_graphs"
+        )
+        result = self._write_plot_payloads_to_excel(payloads, default_name=default_name, heading="Export Saved Graphs to Excel")
+        if failures and result is not None:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Export Saved Graphs to Excel",
+                "Some plots could not be exported:\n\n" + "\n".join(failures[:12]),
+            )
+        return result
 
     def _export_life_metrics_plot_to_excel(self) -> None:
         plot_def = dict(getattr(self, "_last_plot_def", {}) or {})
@@ -29307,12 +29591,17 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         btn_delete = QtWidgets.QPushButton("Delete")
         btn_save_selected = QtWidgets.QPushButton("Save Selected PDF")
         btn_save_all = QtWidgets.QPushButton("Save All PDF")
+        btn_export_excel = QtWidgets.QPushButton("Export Selected to Excel")
+        btn_export_excel.setToolTip("Export the data behind every plot in the selected graph file(s) to one Excel workbook")
         btn_close = QtWidgets.QPushButton("Close")
-        for button in (btn_open, btn_open_all, btn_edit, btn_delete, btn_save_selected, btn_save_all):
+        for button in (btn_open, btn_open_all, btn_edit, btn_delete, btn_save_selected, btn_save_all, btn_export_excel):
             btn_row.addWidget(button)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
+        btn_export_excel.clicked.connect(
+            lambda: self._export_auto_graph_files_excel(self._selected_auto_plot_definitions(list_widget=list_widget))
+        )
 
         def _sync_buttons() -> None:
             self._update_auto_actions(
@@ -29324,6 +29613,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 btn_save_selected=btn_save_selected,
                 btn_save_all=btn_save_all,
             )
+            btn_export_excel.setEnabled(bool(list_widget.selectedItems()))
 
         self._refresh_auto_plots_list(list_widget)
         _sync_buttons()

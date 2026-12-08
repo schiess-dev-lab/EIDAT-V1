@@ -1235,10 +1235,16 @@ class TestQtMainMetricPlotSource(unittest.TestCase):
 
                 info_mock.assert_not_called()
                 self.assertTrue(window.btn_export_life_metrics_excel.isEnabled())
+                # Any other plotted mode exports what is drawn, so the button stays available.
                 window._last_plot_def = {"mode": "metrics"}
                 window._sync_life_metrics_excel_export_action()
-                self.assertFalse(window.btn_export_life_metrics_excel.isEnabled())
+                self.assertTrue(window.btn_export_life_metrics_excel.isEnabled())
+                # Life Metrics still needs its snapshot; nothing plotted means nothing to export.
+                window._last_plot_def = {"mode": "life_metrics"}
                 window._clear_life_metrics_excel_snapshot()
+                self.assertFalse(window.btn_export_life_metrics_excel.isEnabled())
+                window._last_plot_def = {}
+                window._sync_life_metrics_excel_export_action()
                 self.assertFalse(window.btn_export_life_metrics_excel.isEnabled())
         finally:
             window.close()

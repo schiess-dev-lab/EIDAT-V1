@@ -35494,6 +35494,127 @@ def td_perf_export_equation_workbook(
     return path
 
 
+def td_export_plot_data_workbook(
+    output_path: Path,
+    plots: Sequence[Mapping[str, object]] | None,
+) -> dict[str, object]:
+    """
+    Write the data behind one or more plots to an Excel workbook.
+
+    Each plot is `{title, x_label, y_label, z_label, series: [{label, kind, x, y, z?, x_text?}]}`.
+    The workbook gets a `Summary` sheet plus one sheet per plot with a long table
+    (Series | Type | X | X Label | Y | Z) that can be filtered or pivoted.
+    """
+    try:
+        from openpyxl import Workbook  # type: ignore
+        from openpyxl.styles import Font  # type: ignore
+    except Exception as exc:
+        raise RuntimeError("openpyxl is required to export plots to Excel.") from exc
+
+    def _cell(value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            number = float(value)
+            if not math.isfinite(number):
+                return None
+            return int(number) if isinstance(value, int) else number
+        try:
+            number = float(value)  # numpy scalars etc.
+            if not isinstance(value, str):
+                return number if math.isfinite(number) else None
+        except Exception:
+            pass
+        return str(value)
+
+    plot_list = [dict(plot) for plot in (plots or []) if isinstance(plot, Mapping)]
+    plot_list = [plot for plot in plot_list if any(isinstance(item, Mapping) for item in (plot.get("series") or []))]
+    if not plot_list:
+        raise RuntimeError("The plot has no data series to export.")
+
+    bold = Font(bold=True)
+    wb = Workbook()
+    ws_summary = wb.active
+    ws_summary.title = "Summary"
+    ws_summary.append(["Sheet", "Plot", "X axis", "Y axis", "Series", "Points"])
+    for col_idx in range(1, 7):
+        ws_summary.cell(1, col_idx).font = bold
+    used_titles: set[str] = {"summary"}
+    total_points = 0
+    total_series = 0
+    for plot_index, plot in enumerate(plot_list, start=1):
+        title = str(plot.get("title") or "").strip() or f"Plot {plot_index}"
+        x_label = str(plot.get("x_label") or "").strip()
+        y_label = str(plot.get("y_label") or "").strip()
+        z_label = str(plot.get("z_label") or "").strip()
+        series_list = [dict(item) for item in (plot.get("series") or []) if isinstance(item, Mapping)]
+        has_z = any(item.get("z") is not None for item in series_list)
+        sheet_title = _td_safe_excel_sheet_title(f"{plot_index:02d} {title}", used_titles, fallback=f"Plot {plot_index}")
+        used_titles.add(sheet_title.lower())
+        ws = wb.create_sheet(sheet_title)
+        ws.append(["Plot", title])
+        ws.append(["X axis", x_label])
+        ws.append(["Y axis", y_label])
+        if has_z:
+            ws.append(["Z axis", z_label])
+        ws.append([])
+        header = ["Series", "Type", x_label or "X", "X Label", y_label or "Y"]
+        if has_z:
+            header.append(z_label or "Z")
+        ws.append(header)
+        header_row = ws.max_row
+        for col_idx in range(1, len(header) + 1):
+            ws.cell(header_row, col_idx).font = bold
+        for row_idx in range(1, 5):
+            ws.cell(row_idx, 1).font = bold
+        plot_points = 0
+        for item in series_list:
+            label = str(item.get("label") or "").strip() or "series"
+            kind = str(item.get("kind") or "").strip()
+            xs = list(item.get("x") or [])
+            ys = list(item.get("y") or [])
+            zs = list(item.get("z") or []) if item.get("z") is not None else []
+            x_text = list(item.get("x_text") or [])
+            for idx in range(min(len(xs), len(ys))):
+                row = [
+                    label,
+                    kind,
+                    _cell(xs[idx]),
+                    (str(x_text[idx]) if idx < len(x_text) and x_text[idx] not in (None, "") else None),
+                    _cell(ys[idx]),
+                ]
+                if has_z:
+                    row.append(_cell(zs[idx]) if idx < len(zs) else None)
+                ws.append(row)
+                plot_points += 1
+        ws.freeze_panes = ws.cell(header_row + 1, 1)
+        ws.column_dimensions["A"].width = 44
+        ws.column_dimensions["B"].width = 10
+        for letter in ("C", "D", "E", "F"):
+            ws.column_dimensions[letter].width = 22
+        ws_summary.append([sheet_title, title, x_label, y_label, len(series_list), plot_points])
+        total_points += plot_points
+        total_series += len(series_list)
+    ws_summary.column_dimensions["A"].width = 34
+    ws_summary.column_dimensions["B"].width = 60
+    for letter in ("C", "D"):
+        ws_summary.column_dimensions[letter].width = 28
+
+    target = Path(output_path).expanduser()
+    if target.suffix.lower() != ".xlsx":
+        target = target.with_suffix(".xlsx")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _td_save_workbook_atomic(wb, target)
+    return {
+        "path": str(target),
+        "plot_count": len(plot_list),
+        "series_count": int(total_series),
+        "point_count": int(total_points),
+    }
+
+
 def td_export_life_metrics_snapshot_workbook(
     output_path: Path,
     *,
