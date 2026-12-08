@@ -74,13 +74,29 @@ class TestCustomParameterBuilderWidget(unittest.TestCase):
         widget.btn_new_equation.click()
         widget.ed_name.setText("Cf")
         widget._on_form_edited()
-        names = [widget.list_params.item(i).data(0x0100) for i in range(widget.list_params.count())]
-        self.assertEqual(names, ["A_throat", "Chamber Pressure", "Thrust"])
-        widget._insert_parameter_item(widget.list_params.item(2))
+        texts = [widget.list_params.item(i).text() for i in range(widget.list_params.count())]
+        self.assertEqual(
+            texts,
+            [
+                "Custom parameters  (2)",
+                "   A_throat  (constant, in^2)",
+                "   Cf  (equation, this row)",
+                "Source parameters  (2)",
+                "   Chamber Pressure  (psia)",
+                "   Thrust  (lbf)",
+            ],
+        )
+        items = {
+            widget.list_params.item(i).data(0x0100): widget.list_params.item(i)
+            for i in range(widget.list_params.count())
+            if widget.list_params.item(i).data(0x0100)
+        }
+        self.assertEqual(sorted(items), ["A_throat", "Chamber Pressure", "Thrust"], "the row itself cannot be inserted")
+        widget._insert_parameter_item(items["Thrust"])
         widget.ed_expression.insertPlainText(" / (")
-        widget._insert_parameter_item(widget.list_params.item(1))
+        widget._insert_parameter_item(items["Chamber Pressure"])
         widget.ed_expression.insertPlainText(" * ")
-        widget._insert_parameter_item(widget.list_params.item(0))
+        widget._insert_parameter_item(items["A_throat"])
         widget.ed_expression.insertPlainText(")")
 
         self.assertTrue(widget.dirty)
@@ -96,6 +112,27 @@ class TestCustomParameterBuilderWidget(unittest.TestCase):
         self.assertEqual(widget.tbl.item(0, widget.COL_RUN_TYPE).text(), "SS only")
         self.assertEqual(widget.tbl.item(1, widget.COL_SERIAL).text(), "All serials")
         self.assertEqual(widget.tbl.item(1, widget.COL_BODY).text(), rows[1]["expression"])
+
+        # A constant row still shows both lists, but nothing is inserted into it.
+        widget.tbl.selectRow(0)
+        texts = [widget.list_params.item(i).text() for i in range(widget.list_params.count())]
+        self.assertIn("   A_throat  (constant, in^2, this row)", texts)
+        self.assertIn("   Cf  (equation)", texts)
+        self.assertIn("   Thrust  (lbf)", texts)
+        self.assertTrue(widget.insert_box.isEnabled())
+        thrust = next(
+            widget.list_params.item(i)
+            for i in range(widget.list_params.count())
+            if widget.list_params.item(i).data(0x0100) == "Thrust"
+        )
+        widget._insert_parameter_item(thrust)
+        self.assertEqual(widget.definitions()[1]["expression"], rows[1]["expression"])
+        widget.ed_param_filter.setText("thr")
+        texts = [widget.list_params.item(i).text() for i in range(widget.list_params.count())]
+        self.assertEqual(
+            texts,
+            ["Custom parameters  (1)", "   A_throat  (constant, in^2, this row)", "Source parameters  (1)", "   Thrust  (lbf)"],
+        )
 
     def test_duplicate_delete_and_selection_keep_rows_separate(self) -> None:
         widget = self._make_widget(
@@ -206,7 +243,7 @@ class TestCustomParameterBuilderWidget(unittest.TestCase):
 
             widget.tbl.selectRow(1)
             labels = [widget.list_params.item(i).text() for i in range(widget.list_params.count())]
-            self.assertIn("Mass Flow  (lbm/s, saved, not in cache yet)", labels)
+            self.assertIn("   Mass Flow  (lbm/s, saved, not in cache yet)", labels)
             self.assertIn("Linked: Thrust, A_throat", widget.lbl_links.text())
             self.assertNotIn("Not found", widget.lbl_links.text())
 

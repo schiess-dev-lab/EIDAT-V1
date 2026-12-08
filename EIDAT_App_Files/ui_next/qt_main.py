@@ -2869,7 +2869,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         insert_layout = QtWidgets.QVBoxLayout(self.insert_box)
         insert_layout.setContentsMargins(0, 0, 0, 0)
         insert_layout.setSpacing(4)
-        insert_layout.addWidget(QtWidgets.QLabel("Double-click a parameter to link it into the equation (or type [ in the equation):"))
+        insert_layout.addWidget(QtWidgets.QLabel("Custom and source parameters. Double-click one to link it into an equation (or type [ in the equation):"))
         self.ed_param_filter = QtWidgets.QLineEdit()
         self.ed_param_filter.setPlaceholderText("Filter parameters...")
         self.ed_param_filter.textChanged.connect(self._refresh_parameter_list)
@@ -3065,17 +3065,63 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
                 entries.append((name, ", ".join(part for part in details if part)))
         return entries
 
+    def _list_signature(self) -> tuple:
+        return (
+            self._current_index(),
+            tuple((str(row.get("name") or ""), str(row.get("kind") or ""), str(row.get("units") or "")) for row in self._rows),
+        )
+
     def _refresh_parameter_list(self) -> None:
+        self._listed_signature = self._list_signature()
         needle = str(self.ed_param_filter.text() or "").strip().casefold()
         entries = self._linkable_entries()
         self.ed_expression.set_names([name for name, _detail in entries])
-        self.list_params.clear()
-        for name, detail in entries:
-            if needle and needle not in name.casefold():
+        current = self._current_index()
+        own_key = self._norm_ref(self._rows[current].get("name")) if current >= 0 else ""
+        # Both kinds are always listed, each under its own heading.
+        custom: list[tuple[str, str, bool]] = []
+        seen: set[str] = set()
+        for row in self._rows:
+            name = str(row.get("name") or "").strip()
+            key = self._norm_ref(name)
+            if not key or key in seen:
                 continue
-            item = QtWidgets.QListWidgetItem(f"{name}  ({detail})" if detail else name)
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
-            self.list_params.addItem(item)
+            seen.add(key)
+            scopes = sum(1 for other in self._rows if self._norm_ref(other.get("name")) == key)
+            details = ["equation" if str(row.get("kind") or "") == "equation" else "constant"]
+            if str(row.get("units") or "").strip():
+                details.append(str(row.get("units")).strip())
+            if scopes > 1:
+                details.append(f"{scopes} rows")
+            if key == own_key:
+                details.append("this row")
+            custom.append((name, ", ".join(details), key != own_key))
+        source = [(name, detail, True) for name, detail in entries if detail != "custom" or self._norm_ref(name) not in seen]
+        self.list_params.clear()
+        for title, group, empty_text in (
+            ("Custom parameters", custom, "none yet - use New Constant or New Equation"),
+            (
+                "Source parameters",
+                source,
+                "none found - run Update Project, or save names on the Source Parameters tab",
+            ),
+        ):
+            shown = [entry for entry in group if not needle or needle in entry[0].casefold()]
+            header = QtWidgets.QListWidgetItem(f"{title}  ({len(shown)})" if group else f"{title}  ({empty_text})")
+            header.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
+            font = header.font()
+            font.setBold(True)
+            header.setFont(font)
+            header.setForeground(QtGui.QBrush(QtGui.QColor("#0f172a")))
+            header.setBackground(QtGui.QBrush(QtGui.QColor("#e2e8f0")))
+            self.list_params.addItem(header)
+            for name, detail, linkable in shown:
+                item = QtWidgets.QListWidgetItem(f"   {name}  ({detail})" if detail else f"   {name}")
+                if linkable:
+                    item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
+                else:
+                    item.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
+                self.list_params.addItem(item)
         self._refresh_link_status()
 
     def _refresh_link_status(self) -> None:
@@ -3170,7 +3216,8 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             widget.setVisible(not is_equation)
         for widget in (self.lbl_expression, self.ed_expression):
             widget.setVisible(is_equation)
-        self.insert_box.setEnabled(is_equation and self._current_index() >= 0)
+        # The list stays readable for constants too; only inserting needs an equation row.
+        self.insert_box.setEnabled(True)
 
     def _on_selection_changed(self) -> None:
         if self._loading:
@@ -3210,11 +3257,15 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             item = self.tbl.item(index, col)
             if item is not None:
                 item.setText(text)
-        self._refresh_link_status()
+        if self._list_signature() != getattr(self, "_listed_signature", None):
+            self._refresh_parameter_list()  # a name, type or units changed
+        else:
+            self._refresh_link_status()  # typing an equation must not reset the list
 
     def _insert_parameter_item(self, item: QtWidgets.QListWidgetItem) -> None:
         name = str(item.data(QtCore.Qt.ItemDataRole.UserRole) or "").strip()
-        if not name or self._current_index() < 0:
+        index = self._current_index()
+        if not name or index < 0 or str(self._rows[index].get("kind") or "") != "equation":
             return
         self.ed_expression.insert_reference(name)
         self.ed_expression.setFocus()
