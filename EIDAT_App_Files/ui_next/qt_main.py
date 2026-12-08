@@ -2820,6 +2820,14 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
 
         button_row = QtWidgets.QHBoxLayout()
         button_row.addStretch(1)
+        self.btn_parameter_guide = QtWidgets.QPushButton("Parameter Guide...")
+        self.btn_parameter_guide.setToolTip(
+            "Create / refresh the parameter cross-reference guide (CSV) with every source parameter name "
+            "found so far, then open it. Fill in the displayed_parameter column; the guide is applied on the "
+            "next Update Project."
+        )
+        self.btn_parameter_guide.clicked.connect(self._act_open_parameter_guide)
+        button_row.insertWidget(0, self.btn_parameter_guide)
         self.btn_save = QtWidgets.QPushButton("Save + Units")
         self.btn_close = QtWidgets.QPushButton("Close")
         button_row.addWidget(self.btn_save)
@@ -3544,6 +3552,38 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
         self._phase2_rows = next_rows
         self._set_dirty(True)
         self._refresh_table()
+
+    def _act_open_parameter_guide(self) -> None:
+        try:
+            repo = be._td_project_global_repo(self._project_dir, workbook_path=self._workbook_path)
+            if repo is None:
+                raise RuntimeError("Project is missing its Global Repo path.")
+            result = be.td_generate_parameter_guide(repo)
+        except PermissionError:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Parameter Guide",
+                "The parameter guide is open in another program (Excel?). Close it and try again.",
+            )
+            return
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Parameter Guide", str(exc))
+            return
+        guide_path = Path(str(result.get("path") or ""))
+        QtWidgets.QMessageBox.information(
+            self,
+            "Parameter Guide",
+            f"Parameter guide: {guide_path}\n\n"
+            f"Rows: {int(result.get('row_count') or 0)} "
+            f"(new: {int(result.get('added_count') or 0)}, "
+            f"still to fill in: {int(result.get('unfilled_count') or 0)})\n\n"
+            "Fill in displayed_parameter (and units if you want) for each source name, save, "
+            "then run Update Project to apply it.",
+        )
+        try:
+            be.open_path(guide_path)
+        except Exception:
+            pass
 
     def _act_set_display_name(self) -> None:
         rows = self._selected_rows()

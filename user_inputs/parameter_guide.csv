@@ -1,0 +1,12 @@
+﻿# EIDAT parameter guide - cross reference from source-data column names to the parameter names you want to see.
+# One row per source name. Rows starting with # are ignored.
+#   displayed_parameter : the name to show in EIDAT. Give several source names the SAME displayed_parameter to merge them.
+#   preferred_units     : optional. Units to use for that parameter.
+#   ingested_parameter  : the column name exactly as it appears in the source file (case / spaces / punctuation do not matter).
+#   program_title / asset_type / asset_specific_type : optional. Blank = applies everywhere. Fill in to limit the row to that scope;
+#                         the most specific matching row wins.
+#   enabled             : optional. 0 / no hides the parameter; 1 / yes shows it; blank leaves it as it is.
+#   notes               : free text for you. Ignored by EIDAT.
+# The guide wins over automatic matching and over earlier Project Parameters edits for every source name it lists.
+# It is applied on the next Update Project / Project Parameters refresh.
+displayed_parameter,preferred_units,ingested_parameter,program_title,asset_type,asset_specific_type,enabled,notes

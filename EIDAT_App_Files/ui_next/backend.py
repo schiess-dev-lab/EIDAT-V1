@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import hashlib
 import importlib.util
@@ -64,6 +66,7 @@ DEFAULT_PLOT_TERMS_XLSX = DATA_ROOT / "user_inputs" / "plot_terms.xlsx"
 DEFAULT_PROPOSED_PLOTS_JSON = DATA_ROOT / "user_inputs" / "proposed_plots.json"
 DEFAULT_EXCEL_TREND_CONFIG = DATA_ROOT / "user_inputs" / "excel_trend_config.json"
 DEFAULT_TREND_AUTO_REPORT_CONFIG = DATA_ROOT / "user_inputs" / "trend_auto_report_config.json"
+DEFAULT_TD_PARAMETER_GUIDE = DATA_ROOT / "user_inputs" / "parameter_guide.csv"
 DEFAULT_ACCEPTANCE_HEURISTICS = DATA_ROOT / "user_inputs" / "acceptance_heuristics.json"
 EXCEL_EXTENSIONS = {".xlsx", ".xls", ".xlsm", ".mat"}
 EXCEL_ARTIFACT_SUFFIX = "__excel"
@@ -11109,6 +11112,281 @@ def _td_program_parameter_merge_rows(
     return sorted(out_by_key.values(), key=_td_program_parameter_mapping_sort_key)
 
 
+# ---------------------------------------------------------------------------
+# Parameter guide: a user-filled cross reference (CSV) of
+#   "name as it appears in the source data"  ->  "parameter name to display"
+# It is authoritative for every source name it lists: those rows are mapped to
+# the guide's display name / units on every discovery, instead of relying on
+# fuzzy matching and manual rework in Project Parameters.
+# ---------------------------------------------------------------------------
+TD_PARAMETER_GUIDE_HEADERS = [
+    "displayed_parameter",
+    "preferred_units",
+    "ingested_parameter",
+    "program_title",
+    "asset_type",
+    "asset_specific_type",
+    "enabled",
+    "notes",
+]
+TD_PARAMETER_GUIDE_HELP_LINES = [
+    "# EIDAT parameter guide - cross reference from source-data column names to the parameter names you want to see.",
+    "# One row per source name. Rows starting with # are ignored.",
+    "#   displayed_parameter : the name to show in EIDAT. Give several source names the SAME displayed_parameter to merge them.",
+    "#   preferred_units     : optional. Units to use for that parameter.",
+    "#   ingested_parameter  : the column name exactly as it appears in the source file (case / spaces / punctuation do not matter).",
+    "#   program_title / asset_type / asset_specific_type : optional. Blank = applies everywhere. Fill in to limit the row to that scope;",
+    "#                         the most specific matching row wins.",
+    "#   enabled             : optional. 0 / no hides the parameter; 1 / yes shows it; blank leaves it as it is.",
+    "#   notes               : free text for you. Ignored by EIDAT.",
+    "# The guide wins over automatic matching and over earlier Project Parameters edits for every source name it lists.",
+    "# It is applied on the next Update Project / Project Parameters refresh.",
+]
+
+
+def td_parameter_guide_path() -> Path:
+    raw = str(os.environ.get("EIDAT_TD_PARAMETER_GUIDE") or "").strip()
+    return Path(raw).expanduser() if raw else Path(DEFAULT_TD_PARAMETER_GUIDE).expanduser()
+
+
+def _td_parameter_guide_parse_enabled(value: object) -> bool | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if text in {"1", "true", "yes", "y", "on", "show", "enabled"}:
+        return True
+    if text in {"0", "false", "no", "n", "off", "hide", "disabled"}:
+        return False
+    return None
+
+
+def load_td_parameter_guide(path: Path | None = None) -> list[dict[str, object]]:
+    """Read the parameter guide CSV. Missing / unreadable file -> no rows."""
+    guide_path = Path(path).expanduser() if path is not None else td_parameter_guide_path()
+    try:
+        if not guide_path.exists() or not guide_path.is_file():
+            return []
+        text = guide_path.read_text(encoding="utf-8-sig", errors="replace")
+    except Exception:
+        return []
+    data_lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(("#", '"#'))]
+    if not data_lines:
+        return []
+    rows: list[dict[str, object]] = []
+    try:
+        reader = csv.DictReader(data_lines)
+        for raw in reader:
+            item = {
+                str(key or "").strip().lower(): str(value or "").strip()
+                for key, value in (raw or {}).items()
+                if key is not None and not isinstance(value, list)
+            }
+            ingested = item.get("ingested_parameter") or item.get("raw_name") or ""
+            displayed = item.get("displayed_parameter") or item.get("display_name") or ""
+            units = item.get("preferred_units") or item.get("units") or ""
+            enabled = _td_parameter_guide_parse_enabled(item.get("enabled"))
+            if not ingested or not (displayed or units or enabled is not None):
+                continue
+            rows.append(
+                {
+                    "ingested_parameter": ingested,
+                    "displayed_parameter": displayed,
+                    "preferred_units": units,
+                    "program_title": _td_program_parameter_scope_text(item.get("program_title")),
+                    "asset_type": _td_program_parameter_scope_text(item.get("asset_type")),
+                    "asset_specific_type": _td_program_parameter_scope_text(item.get("asset_specific_type")),
+                    "enabled": enabled,
+                    "notes": item.get("notes") or "",
+                }
+            )
+    except Exception:
+        return []
+    return rows
+
+
+def _td_parameter_guide_match(
+    guide_rows: Sequence[Mapping[str, object]] | None,
+    *,
+    ingested_parameter: object,
+    program_title: object = "",
+    asset_type: object = "",
+    asset_specific_type: object = "",
+) -> dict[str, object]:
+    want_raw = _td_param_norm_name(ingested_parameter)
+    if not want_raw:
+        return {}
+    best: dict[str, object] = {}
+    best_score: tuple[int, int, int] | None = None
+    for guide_row in guide_rows or []:
+        if not isinstance(guide_row, Mapping):
+            continue
+        if _td_param_norm_name(guide_row.get("ingested_parameter")) != want_raw:
+            continue
+        score = _td_parameter_mapping_match_score(
+            {
+                "program_titles": [guide_row.get("program_title")] if str(guide_row.get("program_title") or "").strip() else [],
+                "asset_types": [guide_row.get("asset_type")] if str(guide_row.get("asset_type") or "").strip() else [],
+                "asset_specific_types": [guide_row.get("asset_specific_type")] if str(guide_row.get("asset_specific_type") or "").strip() else [],
+            },
+            program_title=program_title,
+            asset_type=asset_type,
+            asset_specific_type=asset_specific_type,
+        )
+        if score is None:
+            continue
+        if best_score is None or score > best_score:
+            best_score = score
+            best = dict(guide_row)
+    return best
+
+
+def td_apply_parameter_guide(
+    rows: Sequence[Mapping[str, object]] | None,
+    *,
+    guide_rows: Sequence[Mapping[str, object]] | None = None,
+    program_title: object = "",
+) -> list[dict[str, object]]:
+    """Force parameter-mapping rows onto the guide's display name / units / enabled state."""
+    guide = list(guide_rows) if guide_rows is not None else load_td_parameter_guide()
+    out: list[dict[str, object]] = []
+    for item in rows or []:
+        normalized = _td_program_parameter_mapping_normalize(item, program_title=program_title)
+        if not normalized:
+            continue
+        match = (
+            _td_parameter_guide_match(
+                guide,
+                ingested_parameter=normalized.get("ingested_parameter"),
+                program_title=normalized.get("program_title"),
+                asset_type=normalized.get("asset_type"),
+                asset_specific_type=normalized.get("asset_specific_type"),
+            )
+            if guide
+            else {}
+        )
+        if match:
+            displayed = str(match.get("displayed_parameter") or "").strip()
+            units = str(match.get("preferred_units") or "").strip()
+            if displayed:
+                normalized["default_display_parameter"] = displayed
+                normalized["displayed_parameter"] = displayed
+                normalized["edited"] = False
+            if units:
+                normalized["preferred_units"] = units
+            if match.get("enabled") is not None:
+                normalized["enabled"] = bool(match.get("enabled"))
+        out.append(normalized)
+    return sorted(out, key=_td_program_parameter_mapping_sort_key)
+
+
+def td_generate_parameter_guide(
+    global_repo: Path | None,
+    *,
+    out_path: Path | None = None,
+    blank_unmapped: bool = True,
+) -> dict[str, object]:
+    """
+    Write / refresh the parameter guide CSV, pre-filled with every source parameter name
+    found in the repo's ProgramRequirements workbooks.
+
+    - Rows already in the guide are kept exactly as the user filled them.
+    - New source names are appended. When the current display name is just the source name
+      (i.e. nothing has been cross-referenced yet) `displayed_parameter` is left blank for the
+      user to fill in; otherwise the current display name is offered as a starting point.
+    """
+    guide_path = Path(out_path).expanduser() if out_path is not None else td_parameter_guide_path()
+    existing = load_td_parameter_guide(guide_path)
+
+    def _key(row: Mapping[str, object]) -> tuple[str, str, str, str]:
+        return _td_program_parameter_scope_key(
+            row.get("program_title"),
+            row.get("asset_type"),
+            row.get("asset_specific_type"),
+            row.get("ingested_parameter"),
+        )
+
+    out_rows: list[dict[str, object]] = [dict(row) for row in existing]
+    seen = {_key(row) for row in out_rows}
+    global_names = {
+        _td_param_norm_name(row.get("ingested_parameter"))
+        for row in out_rows
+        if not (str(row.get("program_title") or "").strip() or str(row.get("asset_type") or "").strip() or str(row.get("asset_specific_type") or "").strip())
+    }
+    added = 0
+    workbooks: list[str] = []
+    root = edin_program_folders_root(global_repo) if global_repo is not None else None
+    if root is not None and root.exists():
+        for workbook_file in sorted(root.glob(f"*/{TD_PROGRAM_REQUIREMENTS_WORKBOOK_NAME}"), key=lambda item: str(item).casefold()):
+            try:
+                mapping_rows = _td_program_requirements_read_parameter_mappings(workbook_file)
+            except Exception:
+                continue
+            workbooks.append(str(workbook_file))
+            for row in mapping_rows:
+                ingested = str(row.get("ingested_parameter") or "").strip()
+                if not ingested:
+                    continue
+                key = _key(row)
+                if key in seen or key[-1] in global_names:
+                    continue
+                seen.add(key)
+                displayed = _td_program_parameter_effective_display(row)
+                if blank_unmapped and _td_param_norm_name(displayed) == _td_param_norm_name(ingested):
+                    displayed = ""
+                out_rows.append(
+                    {
+                        "ingested_parameter": ingested,
+                        "displayed_parameter": displayed,
+                        "preferred_units": str(row.get("preferred_units") or "").strip(),
+                        "program_title": str(row.get("program_title") or "").strip(),
+                        "asset_type": str(row.get("asset_type") or "").strip(),
+                        "asset_specific_type": str(row.get("asset_specific_type") or "").strip(),
+                        "enabled": None,
+                        "notes": "",
+                    }
+                )
+                added += 1
+
+    out_rows.sort(
+        key=lambda row: (
+            str(row.get("program_title") or "").casefold(),
+            str(row.get("asset_type") or "").casefold(),
+            str(row.get("asset_specific_type") or "").casefold(),
+            str(row.get("displayed_parameter") or "\uffff").casefold(),
+            str(row.get("ingested_parameter") or "").casefold(),
+        )
+    )
+    buffer = io.StringIO()
+    for line in TD_PARAMETER_GUIDE_HELP_LINES:
+        buffer.write(line + "\n")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(TD_PARAMETER_GUIDE_HEADERS)
+    for row in out_rows:
+        enabled = row.get("enabled")
+        writer.writerow(
+            [
+                str(row.get("displayed_parameter") or ""),
+                str(row.get("preferred_units") or ""),
+                str(row.get("ingested_parameter") or ""),
+                str(row.get("program_title") or ""),
+                str(row.get("asset_type") or ""),
+                str(row.get("asset_specific_type") or ""),
+                "" if enabled is None else ("1" if enabled else "0"),
+                str(row.get("notes") or ""),
+            ]
+        )
+    guide_path.parent.mkdir(parents=True, exist_ok=True)
+    guide_path.write_text(buffer.getvalue(), encoding="utf-8-sig")
+    return {
+        "path": str(guide_path),
+        "row_count": len(out_rows),
+        "added_count": int(added),
+        "kept_count": len(existing),
+        "unfilled_count": sum(1 for row in out_rows if not str(row.get("displayed_parameter") or "").strip()),
+        "workbooks": workbooks,
+    }
+
+
 def _td_support_program_sheet_name(program_title: str, index: int) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "_", str(program_title or "").strip()).strip("_")
     slug = slug or f"{index + 1:02d}"
@@ -12152,10 +12430,15 @@ def _td_program_requirements_discover_parameter_mappings_by_program(
                         bucket[scope_key] = normalized
         except Exception:
             continue
+    guide_rows = load_td_parameter_guide()
     return {
-        program_title: _td_autonormalize_parameter_mapping_rows(
-            list(program_rows.values()),
-            config_candidates=config_candidates,
+        program_title: td_apply_parameter_guide(
+            _td_autonormalize_parameter_mapping_rows(
+                list(program_rows.values()),
+                config_candidates=config_candidates,
+            ),
+            guide_rows=guide_rows,
+            program_title=program_title,
         )
         for program_title, program_rows in rows_by_program.items()
     }
@@ -12597,9 +12880,12 @@ def _td_program_requirements_write_workbook(
                 if _td_program_parameter_mapping_normalize(item, program_title=program_title)
             ]
             if parameter_mappings is not None
-            else _td_program_parameter_merge_rows(
-                existing_parameter_mappings,
-                discovered_parameter_mappings,
+            else td_apply_parameter_guide(
+                _td_program_parameter_merge_rows(
+                    existing_parameter_mappings,
+                    discovered_parameter_mappings,
+                    program_title=program_title,
+                ),
                 program_title=program_title,
             )
         )
