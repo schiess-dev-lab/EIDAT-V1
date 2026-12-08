@@ -2663,6 +2663,538 @@ class TDProjectEditorDialog(NewProjectWizardDialog):
             self.cb_force_rebuild.setVisible(visible)
 
 
+class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
+    """Build constants and equations that are logged into the project cache like measured parameters."""
+
+    COLS = ["On", "Name", "Type", "Value / Equation", "Units", "Serial", "Sequences"]
+    COL_ENABLED = 0
+    COL_NAME = 1
+    COL_KIND = 2
+    COL_BODY = 3
+    COL_UNITS = 4
+    COL_SERIAL = 5
+    COL_RUN_TYPE = 6
+
+    ALL_SERIALS_LABEL = "All serials"
+    RUN_TYPE_CHOICES = (("all", "PM and SS"), ("PM", "PM only"), ("SS", "SS only"))
+    KIND_CHOICES = (("constant", "Constant"), ("equation", "Equation"))
+
+    applied = QtCore.Signal()
+
+    def __init__(self, project_dir: Path, workbook_path: Path, parent=None):
+        super().__init__(parent)
+        self._project_dir = Path(project_dir).expanduser()
+        self._workbook_path = Path(workbook_path).expanduser()
+        self._rows: list[dict[str, object]] = []
+        self._context: dict[str, object] = {}
+        self._loading = False
+        self._apply_worker: ProjectTaskWorker | None = None
+        self._progress_popup = RepoScanDialog(self)
+        self.dirty = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(8)
+
+        hint = QtWidgets.QLabel(
+            "Add your own parameters. A constant is a fixed number for one serial or all serials (for example a throat "
+            "area). An equation is computed for every sequence from other parameters, written as "
+            "[Parameter Name] with + - * / ^ and parentheses, for example  [Thrust] / ([Chamber Pressure] * [A_throat]). "
+            "The most specific row wins when a name is defined more than once (one serial beats all serials). "
+            "Saved parameters are stored in the project cache and can be plotted and trended like any other parameter."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #475569; font-size: 11px;")
+        layout.addWidget(hint)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        layout.addWidget(splitter, 1)
+
+        left = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+        splitter.addWidget(left)
+
+        self.tbl = QtWidgets.QTableWidget(0, len(self.COLS))
+        self.tbl.setHorizontalHeaderLabels(self.COLS)
+        self.tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setStretchLastSection(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl.horizontalHeader().setSectionResizeMode(self.COL_BODY, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tbl.setWordWrap(False)
+        self.tbl.itemSelectionChanged.connect(self._on_selection_changed)
+        left_layout.addWidget(self.tbl, 1)
+
+        row_buttons = QtWidgets.QHBoxLayout()
+        self.btn_new_constant = QtWidgets.QPushButton("New Constant")
+        self.btn_new_equation = QtWidgets.QPushButton("New Equation")
+        self.btn_duplicate = QtWidgets.QPushButton("Duplicate")
+        self.btn_duplicate.setToolTip("Copy the selected row, for example to give another serial its own value.")
+        self.btn_delete = QtWidgets.QPushButton("Delete")
+        for button in (self.btn_new_constant, self.btn_new_equation, self.btn_duplicate, self.btn_delete):
+            row_buttons.addWidget(button)
+        row_buttons.addStretch(1)
+        left_layout.addLayout(row_buttons)
+
+        self.txt_result = QtWidgets.QPlainTextEdit()
+        self.txt_result.setReadOnly(True)
+        self.txt_result.setPlaceholderText("Check shows here how many sequences each custom parameter resolves for.")
+        self.txt_result.setMaximumHeight(170)
+        left_layout.addWidget(self.txt_result)
+
+        right = QtWidgets.QWidget()
+        right_layout = QtWidgets.QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(8)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+
+        self.form_box = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(self.form_box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.ed_name = QtWidgets.QLineEdit()
+        self.ed_name.setPlaceholderText("e.g. A_throat or Thrust Coefficient")
+        self.ed_units = QtWidgets.QLineEdit()
+        self.cb_kind = QtWidgets.QComboBox()
+        for value, label in self.KIND_CHOICES:
+            self.cb_kind.addItem(label, value)
+        self.cb_serial = QtWidgets.QComboBox()
+        self.cb_serial.setEditable(True)
+        self.cb_serial.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.cb_serial.setToolTip("All serials, or the one serial this row applies to.")
+        self.cb_run_type = QtWidgets.QComboBox()
+        for value, label in self.RUN_TYPE_CHOICES:
+            self.cb_run_type.addItem(label, value)
+        self.chk_enabled = QtWidgets.QCheckBox("Enabled")
+        self.ed_value = QtWidgets.QLineEdit()
+        self.ed_value.setPlaceholderText("Number, e.g. 0.1234")
+        self.ed_expression = QtWidgets.QPlainTextEdit()
+        self.ed_expression.setPlaceholderText("[Thrust] / ([Chamber Pressure] * [A_throat])")
+        self.ed_expression.setMaximumHeight(90)
+        self.ed_notes = QtWidgets.QLineEdit()
+        form.addRow("Name", self.ed_name)
+        form.addRow("Units", self.ed_units)
+        form.addRow("Type", self.cb_kind)
+        form.addRow("Applies to", self.cb_serial)
+        form.addRow("Sequences", self.cb_run_type)
+        form.addRow("", self.chk_enabled)
+        self.lbl_value = QtWidgets.QLabel("Value")
+        self.lbl_expression = QtWidgets.QLabel("Equation")
+        form.addRow(self.lbl_value, self.ed_value)
+        form.addRow(self.lbl_expression, self.ed_expression)
+        form.addRow("Notes", self.ed_notes)
+        right_layout.addWidget(self.form_box)
+
+        self.insert_box = QtWidgets.QWidget()
+        insert_layout = QtWidgets.QVBoxLayout(self.insert_box)
+        insert_layout.setContentsMargins(0, 0, 0, 0)
+        insert_layout.setSpacing(4)
+        insert_layout.addWidget(QtWidgets.QLabel("Double-click a parameter to insert it into the equation:"))
+        self.ed_param_filter = QtWidgets.QLineEdit()
+        self.ed_param_filter.setPlaceholderText("Filter parameters...")
+        self.ed_param_filter.textChanged.connect(self._refresh_parameter_list)
+        insert_layout.addWidget(self.ed_param_filter)
+        self.list_params = QtWidgets.QListWidget()
+        self.list_params.itemDoubleClicked.connect(self._insert_parameter_item)
+        insert_layout.addWidget(self.list_params, 1)
+        self.lbl_functions = QtWidgets.QLabel("")
+        self.lbl_functions.setWordWrap(True)
+        self.lbl_functions.setStyleSheet("color: #475569; font-size: 11px;")
+        insert_layout.addWidget(self.lbl_functions)
+        right_layout.addWidget(self.insert_box, 1)
+
+        action_row = QtWidgets.QHBoxLayout()
+        self.btn_check = QtWidgets.QPushButton("Check")
+        self.btn_check.setToolTip("Validate every row and count the sequences it resolves for. Nothing is saved.")
+        self.btn_save_only = QtWidgets.QPushButton("Save")
+        self.btn_save_only.setToolTip("Save the definitions. They are computed on the next Update Project.")
+        self.btn_save_apply = QtWidgets.QPushButton("Save + Apply Now")
+        self.btn_save_apply.setToolTip(
+            "Save and compute now from the existing project cache (the source files are not re-read)."
+        )
+        action_row.addStretch(1)
+        for button in (self.btn_check, self.btn_save_only, self.btn_save_apply):
+            action_row.addWidget(button)
+        layout.addLayout(action_row)
+
+        self.btn_new_constant.clicked.connect(lambda: self._add_row("constant"))
+        self.btn_new_equation.clicked.connect(lambda: self._add_row("equation"))
+        self.btn_duplicate.clicked.connect(self._duplicate_row)
+        self.btn_delete.clicked.connect(self._delete_row)
+        self.btn_check.clicked.connect(self._act_check)
+        self.btn_save_only.clicked.connect(lambda: self.save())
+        self.btn_save_apply.clicked.connect(self._act_save_apply)
+        self.ed_name.textEdited.connect(self._on_form_edited)
+        self.ed_units.textEdited.connect(self._on_form_edited)
+        self.ed_value.textEdited.connect(self._on_form_edited)
+        self.ed_notes.textEdited.connect(self._on_form_edited)
+        self.ed_expression.textChanged.connect(self._on_form_edited)
+        self.cb_kind.activated.connect(self._on_form_edited)
+        self.cb_run_type.activated.connect(self._on_form_edited)
+        self.cb_serial.activated.connect(self._on_form_edited)
+        self.cb_serial.editTextChanged.connect(self._on_form_edited)
+        self.chk_enabled.clicked.connect(self._on_form_edited)
+
+        self.reload()
+
+    # ---- data ---------------------------------------------------------
+
+    def reload(self) -> None:
+        loader = getattr(be, "td_custom_parameter_builder_context", None)
+        context: dict[str, object] = {}
+        if callable(loader):
+            try:
+                context = dict(loader(self._project_dir, self._workbook_path) or {})
+            except Exception:
+                context = {}
+        self._context = context
+        self._rows = [dict(item) for item in (context.get("definitions") or []) if isinstance(item, Mapping)]
+        self._loading = True
+        try:
+            current_serial = self.cb_serial.currentText()
+            self.cb_serial.clear()
+            self.cb_serial.addItem(self.ALL_SERIALS_LABEL)
+            for serial in context.get("serials") or []:
+                self.cb_serial.addItem(str(serial))
+            self.cb_serial.setEditText(current_serial or self.ALL_SERIALS_LABEL)
+        finally:
+            self._loading = False
+        functions = context.get("functions") if isinstance(context.get("functions"), Mapping) else {}
+        self.lbl_functions.setText(
+            "Functions: " + ", ".join(sorted(str(name) for name in functions)) + ", and the constant pi."
+            if functions
+            else ""
+        )
+        if not bool(context.get("cache_ready")):
+            self.txt_result.setPlainText(
+                "The project cache has not been built yet, so serials and parameter names are not listed. "
+                "Run Update Project first, or type the names by hand."
+            )
+        self._set_dirty(False)
+        self._refresh_table(select_row=0 if self._rows else -1)
+        self._refresh_parameter_list()
+
+    def definitions(self) -> list[dict[str, object]]:
+        return [dict(row) for row in self._rows]
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self.dirty = bool(dirty)
+        self.btn_save_only.setText("Save*" if self.dirty else "Save")
+
+    def _current_index(self) -> int:
+        row = self.tbl.currentRow()
+        return row if 0 <= row < len(self._rows) else -1
+
+    @classmethod
+    def _row_cells(cls, row: Mapping[str, object]) -> list[str]:
+        kind = str(row.get("kind") or "constant")
+        if kind == "equation":
+            body = str(row.get("expression") or "")
+        else:
+            value = row.get("value")
+            body = "" if value is None else f"{float(value):g}"
+        run_type = str(row.get("run_type") or "all")
+        return [
+            "Yes" if bool(row.get("enabled", True)) else "No",
+            str(row.get("name") or ""),
+            "Equation" if kind == "equation" else "Constant",
+            body,
+            str(row.get("units") or ""),
+            str(row.get("serial") or "") or cls.ALL_SERIALS_LABEL,
+            dict(cls.RUN_TYPE_CHOICES).get(run_type, "PM and SS"),
+        ]
+
+    def _refresh_table(self, *, select_row: int | None = None) -> None:
+        target = self._current_index() if select_row is None else select_row
+        self._loading = True
+        try:
+            self.tbl.setRowCount(len(self._rows))
+            for index, row in enumerate(self._rows):
+                for col, text in enumerate(self._row_cells(row)):
+                    item = self.tbl.item(index, col)
+                    if item is None:
+                        item = QtWidgets.QTableWidgetItem()
+                        self.tbl.setItem(index, col, item)
+                    item.setText(text)
+            if 0 <= target < len(self._rows):
+                self.tbl.selectRow(target)
+            else:
+                self.tbl.clearSelection()
+        finally:
+            self._loading = False
+        self._load_form()
+
+    def _refresh_parameter_list(self) -> None:
+        needle = str(self.ed_param_filter.text() or "").strip().casefold()
+        current = self._current_index()
+        own_name = str(self._rows[current].get("name") or "").casefold() if current >= 0 else ""
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in self._rows:
+            name = str(row.get("name") or "").strip()
+            if name and name.casefold() not in seen and name.casefold() != own_name:
+                seen.add(name.casefold())
+                entries.append((name, "custom"))
+        for item in self._context.get("parameters") or []:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                entries.append((name, str(item.get("units") or "").strip()))
+        self.list_params.clear()
+        for name, detail in entries:
+            if needle and needle not in name.casefold():
+                continue
+            item = QtWidgets.QListWidgetItem(f"{name}  ({detail})" if detail else name)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
+            self.list_params.addItem(item)
+
+    # ---- form ---------------------------------------------------------
+
+    def _load_form(self) -> None:
+        index = self._current_index()
+        has_row = index >= 0
+        self.form_box.setEnabled(has_row)
+        self.btn_duplicate.setEnabled(has_row)
+        self.btn_delete.setEnabled(has_row)
+        row = self._rows[index] if has_row else {}
+        kind = str(row.get("kind") or "constant")
+        self._loading = True
+        try:
+            self.ed_name.setText(str(row.get("name") or ""))
+            self.ed_units.setText(str(row.get("units") or ""))
+            self.cb_kind.setCurrentIndex(max(0, self.cb_kind.findData(kind)))
+            self.cb_serial.setEditText(str(row.get("serial") or "") or self.ALL_SERIALS_LABEL)
+            self.cb_run_type.setCurrentIndex(max(0, self.cb_run_type.findData(str(row.get("run_type") or "all"))))
+            self.chk_enabled.setChecked(bool(row.get("enabled", True)))
+            value = row.get("value")
+            self.ed_value.setText("" if value is None else f"{float(value):g}")
+            if self.ed_expression.toPlainText() != str(row.get("expression") or ""):
+                self.ed_expression.setPlainText(str(row.get("expression") or ""))
+            self.ed_notes.setText(str(row.get("notes") or ""))
+        finally:
+            self._loading = False
+        self._sync_kind_widgets(kind if has_row else "constant")
+
+    def _sync_kind_widgets(self, kind: str) -> None:
+        is_equation = kind == "equation"
+        for widget in (self.lbl_value, self.ed_value):
+            widget.setVisible(not is_equation)
+        for widget in (self.lbl_expression, self.ed_expression):
+            widget.setVisible(is_equation)
+        self.insert_box.setEnabled(is_equation and self._current_index() >= 0)
+
+    def _on_selection_changed(self) -> None:
+        if self._loading:
+            return
+        self._load_form()
+        self._refresh_parameter_list()
+
+    def _on_form_edited(self, *_args) -> None:
+        if self._loading:
+            return
+        index = self._current_index()
+        if index < 0:
+            return
+        row = self._rows[index]
+        serial_text = str(self.cb_serial.currentText() or "").strip()
+        if serial_text.casefold() == self.ALL_SERIALS_LABEL.casefold():
+            serial_text = ""
+        value_text = str(self.ed_value.text() or "").strip().replace(",", "")
+        try:
+            value: float | None = float(value_text) if value_text else None
+        except Exception:
+            value = None
+        row.update(
+            {
+                "name": " ".join(str(self.ed_name.text() or "").split()),
+                "units": str(self.ed_units.text() or "").strip(),
+                "kind": str(self.cb_kind.currentData() or "constant"),
+                "serial": serial_text,
+                "run_type": str(self.cb_run_type.currentData() or "all"),
+                "enabled": bool(self.chk_enabled.isChecked()),
+                "value": value,
+                "expression": str(self.ed_expression.toPlainText() or "").strip(),
+                "notes": str(self.ed_notes.text() or "").strip(),
+            }
+        )
+        self._set_dirty(True)
+        self._sync_kind_widgets(str(row.get("kind") or "constant"))
+        for col, text in enumerate(self._row_cells(row)):
+            item = self.tbl.item(index, col)
+            if item is not None:
+                item.setText(text)
+
+    def _insert_parameter_item(self, item: QtWidgets.QListWidgetItem) -> None:
+        name = str(item.data(QtCore.Qt.ItemDataRole.UserRole) or "").strip()
+        if not name or self._current_index() < 0:
+            return
+        self.ed_expression.insertPlainText(f"[{name}]")
+        self.ed_expression.setFocus()
+
+    # ---- row actions --------------------------------------------------
+
+    def _add_row(self, kind: str) -> None:
+        self._rows.append(
+            {
+                "id": "",
+                "name": "",
+                "units": "",
+                "kind": kind,
+                "value": None,
+                "expression": "",
+                "serial": "",
+                "run_type": "all",
+                "enabled": True,
+                "notes": "",
+            }
+        )
+        self._set_dirty(True)
+        self._refresh_table(select_row=len(self._rows) - 1)
+        self._refresh_parameter_list()
+        self.ed_name.setFocus()
+
+    def _duplicate_row(self) -> None:
+        index = self._current_index()
+        if index < 0:
+            return
+        clone = dict(self._rows[index])
+        clone["id"] = ""
+        self._rows.insert(index + 1, clone)
+        self._set_dirty(True)
+        self._refresh_table(select_row=index + 1)
+        self.cb_serial.setFocus()
+
+    def _delete_row(self) -> None:
+        index = self._current_index()
+        if index < 0:
+            return
+        del self._rows[index]
+        self._set_dirty(True)
+        self._refresh_table(select_row=min(index, len(self._rows) - 1))
+        self._refresh_parameter_list()
+
+    # ---- check / save / apply -----------------------------------------
+
+    @staticmethod
+    def format_summary(summary: Mapping[str, object] | None) -> str:
+        data = dict(summary or {})
+        lines: list[str] = []
+        errors = [str(item) for item in (data.get("errors") or []) if str(item).strip()]
+        if errors:
+            lines.append("Fix these first:")
+            lines.extend(f"  - {item}" for item in errors)
+            return "\n".join(lines)
+        for item in data.get("results") or []:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "")
+            units = str(item.get("units") or "").strip()
+            title = f"{name} [{units}]" if units else name
+            sequences = int(item.get("sequences") or 0)
+            if sequences <= 0:
+                lines.append(f"{title}: not computed for any sequence")
+                continue
+            serial_count = len(item.get("serials") or [])
+            text = f"{title}: {sequences} sequence(s) across {serial_count} serial(s)"
+            sample = item.get("sample") if isinstance(item.get("sample"), Mapping) else None
+            if sample:
+                text += f"; e.g. {sample.get('serial')} / {sample.get('sequence')} mean = {float(sample.get('mean') or 0.0):.6g}"
+            lines.append(text)
+        skipped = [item for item in (data.get("skipped") or []) if isinstance(item, Mapping)]
+        if skipped:
+            lines.append("")
+            lines.append("Skipped:")
+            for item in skipped:
+                lines.append(f"  - {item.get('name')}: {int(item.get('sequences') or 0)} sequence(s), {item.get('reason')}")
+        problems = [str(item) for item in (data.get("problems") or []) if str(item).strip()]
+        if problems:
+            lines.append("")
+            lines.append("Problems:")
+            lines.extend(f"  - {item}" for item in problems)
+        return "\n".join(lines) if lines else "No custom parameters defined."
+
+    def _act_check(self) -> None:
+        checker = getattr(be, "td_check_custom_parameters", None)
+        if not callable(checker):
+            return
+        try:
+            summary = checker(self._project_dir, self._workbook_path, self.definitions())
+        except Exception as exc:
+            self.txt_result.setPlainText(f"Check failed: {exc}")
+            return
+        self.txt_result.setPlainText(self.format_summary(summary))
+
+    def save(self) -> bool:
+        saver = getattr(be, "save_td_custom_parameters", None)
+        if not callable(saver):
+            return False
+        try:
+            saved = saver(self._project_dir, self.definitions(), workbook_path=self._workbook_path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Custom Parameters", str(exc))
+            return False
+        index = self._current_index()
+        self._rows = [dict(item) for item in (saved or []) if isinstance(item, Mapping)]
+        self._set_dirty(False)
+        self._refresh_table(select_row=index)
+        return True
+
+    def _set_busy(self, busy: bool) -> None:
+        for widget in (self.tbl, self.form_box, self.insert_box, self.btn_check, self.btn_save_only, self.btn_save_apply,
+                       self.btn_new_constant, self.btn_new_equation, self.btn_duplicate, self.btn_delete):
+            widget.setEnabled(not busy)
+        if not busy:
+            self._load_form()
+
+    def is_busy(self) -> bool:
+        return self._apply_worker is not None and self._apply_worker.isRunning()
+
+    def _act_save_apply(self) -> None:
+        if self.is_busy() or not self.save():
+            return
+        applier = getattr(be, "td_apply_custom_parameters", None)
+        if not callable(applier):
+            return
+        self._set_busy(True)
+        self._progress_popup.begin("Applying custom parameters", heading="Custom Parameters")
+        project_dir, workbook_path = self._project_dir, self._workbook_path
+        self._apply_worker = ProjectTaskWorker(
+            lambda report: applier(project_dir, workbook_path, progress_cb=report),
+            parent=self,
+        )
+        self._apply_worker.progress.connect(lambda text: self._progress_popup.append_detail_line(str(text or "").strip()))
+        self._apply_worker.completed.connect(self._on_apply_completed)
+        self._apply_worker.failed.connect(self._on_apply_failed)
+        self._apply_worker.start()
+
+    def _on_apply_completed(self, payload: object) -> None:
+        self._apply_worker = None
+        self._set_busy(False)
+        result = dict(payload) if isinstance(payload, Mapping) else {}
+        summary = result.get("custom_parameters") if isinstance(result.get("custom_parameters"), Mapping) else {}
+        self._progress_popup.finish("Custom parameters applied", success=True)
+        self.txt_result.setPlainText("Applied to the project cache.\n\n" + self.format_summary(summary))
+        self.applied.emit()
+
+    def _on_apply_failed(self, message: str) -> None:
+        self._apply_worker = None
+        self._set_busy(False)
+        self._progress_popup.finish("Custom parameters were not applied", success=False)
+        QtWidgets.QMessageBox.warning(
+            self,
+            "Custom Parameters",
+            str(message or "Unable to apply custom parameters.")
+            + "\n\nThe definitions are saved and will be applied on the next Update Project.",
+        )
+
+
 class TDParameterNormalizationDialog(QtWidgets.QDialog):
     PHASE_PARAMETERS = "parameters"
     PHASE_UNITS = "units"
@@ -2756,12 +3288,20 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
         self.lbl_hint.setStyleSheet("color: #475569; font-size: 11px;")
         layout.addWidget(self.lbl_hint)
 
+        self.tabs = QtWidgets.QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        source_tab = QtWidgets.QWidget()
+        source_layout = QtWidgets.QVBoxLayout(source_tab)
+        source_layout.setContentsMargins(0, 8, 0, 0)
+        source_layout.setSpacing(10)
+        self.tabs.addTab(source_tab, "Source Parameters")
+
         self.ed_filter = QtWidgets.QLineEdit()
         self.ed_filter.textChanged.connect(self._refresh_table)
-        layout.addWidget(self.ed_filter)
+        source_layout.addWidget(self.ed_filter)
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        layout.addWidget(splitter, 1)
+        source_layout.addWidget(splitter, 1)
 
         left = QtWidgets.QWidget()
         left_layout = QtWidgets.QVBoxLayout(left)
@@ -2842,8 +3382,37 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
         self.btn_save.clicked.connect(self._act_save)
         self.btn_close.clicked.connect(self._act_close)
 
+        self.custom_builder: TDCustomParameterBuilderWidget | None = None
+        try:
+            self.custom_builder = TDCustomParameterBuilderWidget(self._project_dir, self._workbook_path, self)
+        except Exception:
+            self.custom_builder = None
+        if self.custom_builder is not None:
+            self.tabs.addTab(self.custom_builder, "Custom Parameters")
+            self.custom_builder.applied.connect(self._on_custom_parameters_applied)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
         self._reload_context()
         self._set_phase(self.PHASE_PARAMETERS)
+
+    def _on_tab_changed(self, _index: int = 0) -> None:
+        on_custom = self.custom_builder is not None and self.tabs.currentWidget() is self.custom_builder
+        self.btn_save.setVisible(not on_custom)
+        self.btn_parameter_guide.setVisible(not on_custom)
+        self.lbl_hint.setVisible(not on_custom)
+        if on_custom:
+            self.lbl_title.setText("Custom Parameters")
+        else:
+            self.lbl_title.setText("Project Parameters" if self._phase == self.PHASE_PARAMETERS else "Parameter Units")
+
+    def _on_custom_parameters_applied(self) -> None:
+        self.saved = True
+        try:
+            self._reload_context()
+            if self._phase == self.PHASE_PARAMETERS:
+                self._refresh_table()
+        except Exception:
+            pass
 
     @staticmethod
     def _norm_name(value: object) -> str:
@@ -3811,6 +4380,25 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
     def _act_close(self) -> None:
         if self._save_worker is not None and self._save_worker.isRunning():
             return
+        builder = getattr(self, "custom_builder", None)
+        if builder is not None:
+            if builder.is_busy():
+                return
+            if builder.dirty:
+                answer = QtWidgets.QMessageBox.question(
+                    self,
+                    "Close Project Parameters",
+                    "Save the custom parameter changes before closing?\n\n"
+                    "Saved custom parameters are computed on the next Update Project.",
+                    QtWidgets.QMessageBox.StandardButton.Save
+                    | QtWidgets.QMessageBox.StandardButton.Discard
+                    | QtWidgets.QMessageBox.StandardButton.Cancel,
+                    QtWidgets.QMessageBox.StandardButton.Save,
+                )
+                if answer == QtWidgets.QMessageBox.StandardButton.Cancel:
+                    return
+                if answer == QtWidgets.QMessageBox.StandardButton.Save and not builder.save():
+                    return
         if self._dirty:
             answer = self._prompt_close_choice()
             if answer == QtWidgets.QMessageBox.StandardButton.Save:

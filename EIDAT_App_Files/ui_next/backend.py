@@ -19211,6 +19211,20 @@ def _rebuild_test_data_project_calc_cache_from_raw(
         "total_s": 0.0,
     }
 
+    # User-built parameters are written into the raw cache as ordinary curves so
+    # everything below (and every plot) treats them like measured parameters.
+    try:
+        custom_parameters_summary = _td_custom_parameters_apply_to_raw_cache(
+            db_path.parent,
+            raw_db_path,
+            impl_db=db_path,
+            workbook_path=wb_path,
+            progress_cb=progress_cb,
+        )
+    except Exception as exc:
+        custom_parameters_summary = {"error": str(exc)}
+        _td_emit_progress(progress_cb, f"Custom parameters skipped: {exc}")
+
     _td_emit_progress(progress_cb, "Reading raw Test Data cache")
     t0 = time.perf_counter()
     with sqlite3.connect(str(raw_db_path)) as raw_conn:
@@ -20389,7 +20403,788 @@ def _rebuild_test_data_project_calc_cache_from_raw(
         "life_metrics_written": life_metrics_written,
         "mode": "calc_from_raw",
         "timings": dict(timings),
+        "custom_parameters": dict(custom_parameters_summary),
     }
+
+
+# ---------------------------------------------------------------------------
+# Custom (user-built) parameters
+#
+# Definitions live in <project>/td_custom_parameters.json (see
+# td_custom_parameters.py). They are evaluated per sequence and written into the
+# raw curve cache as ordinary curves, so the calculated metrics, plots, the
+# performance plotter and the auto report all pick them up with no special
+# handling.
+# ---------------------------------------------------------------------------
+
+TD_CUSTOM_PARAMETER_TRACK_TABLE = "td_custom_parameter_curves"
+TD_CUSTOM_PARAMETER_SIGNATURE_META_KEY = "custom_parameters_signature"
+TD_CUSTOM_PARAMETER_SOURCE_KIND = "custom_parameter"
+
+
+def td_custom_parameters_path(project_dir: Path) -> Path:
+    from . import td_custom_parameters as tcp  # local import
+
+    return tcp.custom_parameters_path(project_dir)
+
+
+def load_td_custom_parameters(project_dir: Path) -> list[dict[str, object]]:
+    from . import td_custom_parameters as tcp  # local import
+
+    return tcp.load_definitions(project_dir)
+
+
+def _td_custom_parameters_ensure_track_table(raw_conn: sqlite3.Connection) -> None:
+    raw_conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {TD_CUSTOM_PARAMETER_TRACK_TABLE} (
+            run_name TEXT NOT NULL,
+            y_name TEXT NOT NULL,
+            x_name TEXT NOT NULL,
+            observation_id TEXT NOT NULL,
+            computed_epoch_ns INTEGER NOT NULL,
+            PRIMARY KEY (run_name, y_name, x_name, observation_id)
+        )
+        """
+    )
+
+
+def _td_custom_parameters_tracked_keys(raw_conn: sqlite3.Connection) -> list[tuple[str, str, str, str, int]]:
+    try:
+        rows = raw_conn.execute(
+            f"SELECT run_name, y_name, x_name, observation_id, computed_epoch_ns FROM {TD_CUSTOM_PARAMETER_TRACK_TABLE}"
+        ).fetchall()
+    except Exception:
+        return []
+    return [
+        (str(run or ""), str(y_name or ""), str(x_name or ""), str(obs_id or ""), int(epoch or 0))
+        for run, y_name, x_name, obs_id, epoch in rows
+    ]
+
+
+def _td_custom_parameters_clear_from_raw_cache(raw_conn: sqlite3.Connection) -> int:
+    """Remove the curves this feature wrote earlier (and only those)."""
+    tracked = _td_custom_parameters_tracked_keys(raw_conn)
+    if not tracked:
+        return 0
+    raw_conn.executemany(
+        """
+        DELETE FROM td_curves_raw
+        WHERE run_name=? AND y_name=? AND x_name=? AND observation_id=? AND computed_epoch_ns=?
+        """,
+        tracked,
+    )
+    by_table: dict[str, list[tuple[str, int]]] = {}
+    run_params: set[tuple[str, str]] = set()
+    for run_name, y_name, _x_name, obs_id, epoch in tracked:
+        run_params.add((run_name, y_name))
+        by_table.setdefault(_td_raw_curve_table_name(run_name, y_name), []).append((obs_id, epoch))
+    for table_name, keys in by_table.items():
+        if not _td_table_exists(raw_conn, table_name):
+            continue
+        raw_conn.executemany(
+            f"DELETE FROM {_quote_ident(table_name)} WHERE observation_id=? AND computed_epoch_ns=?",
+            keys,
+        )
+    for run_name, y_name in run_params:
+        remaining = raw_conn.execute(
+            "SELECT COUNT(*) FROM td_curves_raw WHERE run_name=? AND y_name=?",
+            (run_name, y_name),
+        ).fetchone()
+        if int((remaining or [0])[0] or 0) > 0:
+            continue
+        raw_conn.execute(
+            "DELETE FROM td_raw_curve_catalog WHERE run_name=? AND parameter_name=?",
+            (run_name, y_name),
+        )
+        raw_conn.execute(
+            "DELETE FROM td_columns_raw WHERE run_name=? AND name=? AND kind='y'",
+            (run_name, y_name),
+        )
+        table_name = _td_raw_curve_table_name(run_name, y_name)
+        if _td_table_exists(raw_conn, table_name):
+            left = raw_conn.execute(f"SELECT COUNT(*) FROM {_quote_ident(table_name)}").fetchone()
+            if int((left or [0])[0] or 0) == 0:
+                _sqlite_drop_table(raw_conn, table_name)
+    raw_conn.execute(f"DELETE FROM {TD_CUSTOM_PARAMETER_TRACK_TABLE}")
+    return len(tracked)
+
+
+def _td_custom_parameters_display_resolver(
+    project_dir: Path,
+    impl_db: Path | None,
+    workbook_path: Path | None,
+) -> Callable[[str, str, str], str]:
+    """Return ``f(raw_name, program_title, serial) -> displayed parameter name``."""
+    normalization: dict[str, object] | None = None
+    try:
+        repo_rows = load_td_repo_parameter_mappings(
+            project_dir,
+            workbook_path=workbook_path,
+            db_path=impl_db,
+        )
+        normalization = _td_build_repo_parameter_normalization(repo_rows)
+        normalization, _unused = _td_project_parameter_group_overrides(project_dir, normalization)
+    except Exception:
+        normalization = None
+    asset_by_serial: dict[str, tuple[str, str]] = {}
+    if impl_db is not None and Path(impl_db).exists():
+        try:
+            with closing(sqlite3.connect(str(impl_db))) as conn:
+                for serial, asset_type, asset_specific_type in conn.execute(
+                    "SELECT serial, COALESCE(asset_type, ''), COALESCE(asset_specific_type, '') FROM td_source_metadata"
+                ).fetchall():
+                    asset_by_serial[str(serial or "").strip()] = (
+                        str(asset_type or "").strip(),
+                        str(asset_specific_type or "").strip(),
+                    )
+        except Exception:
+            asset_by_serial = {}
+    cache: dict[tuple[str, str, str, str], str] = {}
+
+    def _display(raw_name: str, program_title: str, serial: str) -> str:
+        raw_text = str(raw_name or "").strip()
+        if normalization is None or not raw_text:
+            return raw_text
+        asset_type, asset_specific_type = asset_by_serial.get(str(serial or "").strip(), ("", ""))
+        key = (raw_text, str(program_title or "").strip(), asset_type, asset_specific_type)
+        if key not in cache:
+            try:
+                canonical_id = _td_effective_parameter_canonical(
+                    normalization,
+                    raw_text,
+                    key[1],
+                    asset_type,
+                    asset_specific_type,
+                )
+                cache[key] = (
+                    _td_parameter_display_name_for_group(normalization, canonical_id, fallback=raw_text) or raw_text
+                )
+            except Exception:
+                cache[key] = raw_text
+        return cache[key]
+
+    return _display
+
+
+def _td_custom_parameters_load_observations(
+    raw_conn: sqlite3.Connection,
+    display_name: Callable[[str, str, str], str],
+) -> list[dict[str, object]]:
+    """One entry per sequence observation, with its source curves indexed by name."""
+    tracked = {
+        (run_name, y_name, x_name, obs_id)
+        for run_name, y_name, x_name, obs_id, _epoch in _td_custom_parameters_tracked_keys(raw_conn)
+    }
+    run_type_by_obs: dict[str, str] = {}
+    try:
+        for obs_id, run_type in raw_conn.execute(
+            "SELECT observation_id, COALESCE(run_type, '') FROM td_raw_condition_observations"
+        ).fetchall():
+            run_type_by_obs[str(obs_id or "").strip()] = str(run_type or "").strip()
+    except Exception:
+        run_type_by_obs = {}
+    run_type_by_run: dict[str, str] = {}
+    display_by_run: dict[str, str] = {}
+    try:
+        for run_name, run_type, display in raw_conn.execute(
+            "SELECT run_name, COALESCE(run_type, ''), COALESCE(display_name, '') FROM td_raw_sequences"
+        ).fetchall():
+            run_type_by_run[str(run_name or "").strip()] = str(run_type or "").strip()
+            display_by_run[str(run_name or "").strip()] = str(display or "").strip()
+    except Exception:
+        pass
+    observations: dict[tuple[str, str], dict[str, object]] = {}
+    rows = raw_conn.execute(
+        """
+        SELECT run_name, y_name, x_name, observation_id, serial, COALESCE(program_title, ''),
+               COALESCE(source_run_name, ''), n_points, source_mtime_ns
+        FROM td_curves_raw
+        ORDER BY run_name, serial, observation_id, y_name
+        """
+    ).fetchall()
+    for run_name, y_name, x_name, obs_id, serial, program_title, source_run_name, n_points, source_mtime_ns in rows:
+        run = str(run_name or "").strip()
+        y_text = str(y_name or "").strip()
+        x_text = str(x_name or "").strip()
+        obs_key = str(obs_id or "").strip()
+        serial_text = str(serial or "").strip()
+        if not run or not y_text or not x_text or not obs_key or not serial_text:
+            continue
+        if (run, y_text, x_text, obs_key) in tracked:
+            continue
+        obs = observations.setdefault(
+            (run, obs_key),
+            {
+                "run_name": run,
+                "observation_id": obs_key,
+                "serial": serial_text,
+                "program_title": str(program_title or "").strip(),
+                "source_run_name": str(source_run_name or "").strip(),
+                "source_mtime_ns": source_mtime_ns,
+                "run_type": run_type_by_obs.get(obs_key) or run_type_by_run.get(run) or "",
+                "run_display_name": display_by_run.get(run) or run,
+                "raw_keys": set(),
+                "curves": {},
+                "reference": None,
+            },
+        )
+        curve = (y_text, x_text, int(n_points or 0))
+        curves = cast(dict[str, tuple[str, str, int]], obs["curves"])
+        raw_key = _td_param_norm_name(y_text)
+        if raw_key:
+            cast(set[str], obs["raw_keys"]).add(raw_key)
+            curves[raw_key] = curve
+        shown_key = _td_param_norm_name(display_name(y_text, str(obs["program_title"]), serial_text))
+        if shown_key:
+            curves.setdefault(f"display:{shown_key}", curve)
+        reference = cast(tuple[str, str, int] | None, obs["reference"])
+        if reference is None or curve[2] > reference[2]:
+            obs["reference"] = curve
+    return list(observations.values())
+
+
+def _td_custom_parameters_compute(
+    raw_conn: sqlite3.Connection,
+    plan: object,
+    observations: Sequence[Mapping[str, object]],
+    *,
+    on_result: Callable[[Mapping[str, object], Mapping[str, object], object, object, str], None] | None = None,
+) -> dict[str, object]:
+    """Evaluate every definition for every sequence in scope.
+
+    ``on_result(obs, definition, x_array, y_array, x_json_or_blank)`` is called for
+    each computed curve. Returns a summary used for both the real run and "Check".
+    """
+    from . import td_custom_parameters as tcp  # local import
+
+    np = _td_perf_import_numpy()
+    plan = cast(tcp.DefinitionPlan, plan)
+    stats: dict[str, dict[str, object]] = {}
+    skipped: dict[tuple[str, str], int] = {}
+
+    def _skip(name: str, reason: str) -> None:
+        skipped[(name, reason)] = int(skipped.get((name, reason)) or 0) + 1
+
+    def _load_curve(run_name: str, curve: tuple[str, str, int], obs_id: str):
+        row = raw_conn.execute(
+            "SELECT x_json, y_json FROM td_curves_raw WHERE run_name=? AND y_name=? AND x_name=? AND observation_id=?",
+            (run_name, curve[0], curve[1], obs_id),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            xs = np.asarray(json.loads(row[0] or "[]"), dtype=float)
+            ys = np.asarray(json.loads(row[1] or "[]"), dtype=float)
+        except Exception:
+            return None
+        count = min(int(xs.size), int(ys.size))
+        if count <= 0:
+            return None
+        return xs[:count], ys[:count], (str(row[0] or "") if int(xs.size) == count else "")
+
+    def _align(base_x, xs, ys):
+        if xs.size == base_x.size and bool(np.allclose(xs, base_x, rtol=0.0, atol=1e-9, equal_nan=True)):
+            return ys
+        if xs.size >= 2 and bool(np.all(np.diff(xs) > 0)) and bool(np.all(np.isfinite(base_x))):
+            # Different sample rows: interpolate onto the first input's X values.
+            return np.interp(base_x, xs, ys, left=float("nan"), right=float("nan"))
+        return None
+
+    for obs in observations:
+        run_name = str(obs.get("run_name") or "")
+        obs_id = str(obs.get("observation_id") or "")
+        serial = str(obs.get("serial") or "")
+        curves = cast(dict[str, tuple[str, str, int]], obs.get("curves") or {})
+        raw_keys = cast(set[str], obs.get("raw_keys") or set())
+        loaded: dict[tuple[str, str], object] = {}
+        computed: dict[str, object] = {}  # name key -> float | (x, y, x_json)
+
+        def _source_value(name_key: str):
+            curve = curves.get(name_key) or curves.get(f"display:{name_key}")
+            if curve is None:
+                return None
+            cache_key = (curve[0], curve[1])
+            if cache_key not in loaded:
+                loaded[cache_key] = _load_curve(run_name, curve, obs_id)
+            payload = loaded[cache_key]
+            return None if payload is None else (payload[0], payload[1], payload[2], curve[1])
+
+        for name_key in plan.order:
+            definition = plan.pick(name_key, serial=serial, run_type=obs.get("run_type"))
+            if definition is None:
+                continue
+            name = str(definition["name"])
+            if name_key in raw_keys:
+                _skip(name, "a parameter with this name already exists in the test data")
+                continue
+            base = None  # (x, x_json, x_name)
+            result = None
+            if definition["kind"] == tcp.TD_CUSTOM_KIND_CONSTANT:
+                result = float(cast(float, definition["value"]))
+            else:
+                compiled = plan.compiled[str(definition["id"])]
+                values: dict[str, object] = {}
+                missing = ""
+                misaligned = ""
+                for ref in compiled.refs:
+                    ref_key = tcp.norm_name(ref)
+                    value = computed.get(ref_key)
+                    if value is None:
+                        value = _source_value(ref_key)
+                    if value is None:
+                        missing = ref
+                        break
+                    if isinstance(value, float):
+                        values[ref_key] = value
+                        continue
+                    xs, ys, x_json_text, x_name = cast(tuple, value)
+                    if base is None:
+                        base = (xs, x_json_text, x_name)
+                        values[ref_key] = ys
+                        continue
+                    aligned = _align(base[0], xs, ys)
+                    if aligned is None:
+                        misaligned = ref
+                        break
+                    values[ref_key] = aligned
+                if missing:
+                    _skip(name, f"'{missing}' is not available in the sequence")
+                    continue
+                if misaligned:
+                    _skip(name, f"'{misaligned}' could not be lined up with the other inputs")
+                    continue
+                try:
+                    result = compiled.evaluate(values)
+                except Exception as exc:
+                    _skip(name, f"equation failed ({exc})")
+                    continue
+            if isinstance(result, float):
+                if not math.isfinite(result):
+                    _skip(name, "result is not a finite number")
+                    continue
+                if base is None:
+                    reference = cast(tuple[str, str, int] | None, obs.get("reference"))
+                    payload = _source_value(_td_param_norm_name(reference[0])) if reference else None
+                    if payload is None:
+                        _skip(name, "sequence has no data rows")
+                        continue
+                    base = (payload[0], payload[2], payload[3])
+                computed[name_key] = float(result)
+                out_x = base[0]
+                out_y = np.full(out_x.shape, float(result), dtype=float)
+                out_x_json = str(base[1] or "")
+            else:
+                assert base is not None
+                out_y = np.asarray(result, dtype=float)
+                out_x = base[0]
+                if out_y.shape != out_x.shape:
+                    _skip(name, "result size does not match the sequence")
+                    continue
+                keep = np.isfinite(out_y) & np.isfinite(out_x)
+                if not bool(keep.any()):
+                    _skip(name, "result has no finite values")
+                    continue
+                if bool(keep.all()):
+                    out_x_json = str(base[1] or "")
+                else:
+                    out_x, out_y = out_x[keep], out_y[keep]
+                    out_x_json = ""
+                computed[name_key] = (out_x, out_y, out_x_json, base[2])
+            entry = stats.setdefault(
+                name,
+                {"name": name, "units": str(definition["units"]), "sequences": 0, "serials": set(), "sample": None},
+            )
+            entry["sequences"] = int(entry["sequences"] or 0) + 1
+            cast(set[str], entry["serials"]).add(serial)
+            if entry["sample"] is None:
+                entry["sample"] = {
+                    "serial": serial,
+                    "sequence": str(obs.get("source_run_name") or run_name),
+                    "mean": float(np.mean(out_y)),
+                }
+            if on_result is not None:
+                on_result(obs, {**definition, "_x_name": base[2]}, out_x, out_y, out_x_json)
+
+    results = []
+    for entry in stats.values():
+        serials = sorted(cast(set[str], entry["serials"]), key=str.casefold)
+        results.append(
+            {
+                "name": entry["name"],
+                "units": entry["units"],
+                "sequences": int(entry["sequences"] or 0),
+                "serials": serials,
+                "sample": entry["sample"],
+            }
+        )
+    computed_names = {tcp.norm_name(item["name"]) for item in results}
+    for row in plan.rows:
+        if tcp.norm_name(row["name"]) not in computed_names:
+            computed_names.add(tcp.norm_name(row["name"]))
+            results.append({"name": row["name"], "units": row["units"], "sequences": 0, "serials": [], "sample": None})
+    return {
+        "results": sorted(results, key=lambda item: str(item["name"]).casefold()),
+        "skipped": [
+            {"name": name, "reason": reason, "sequences": count}
+            for (name, reason), count in sorted(skipped.items(), key=lambda item: (item[0][0].casefold(), -item[1]))
+        ],
+        "problems": list(plan.problems),
+    }
+
+
+def _td_custom_parameters_apply_to_raw_cache(
+    project_dir: Path,
+    raw_db_path: Path,
+    *,
+    impl_db: Path | None = None,
+    workbook_path: Path | None = None,
+    definitions: Sequence[Mapping[str, object]] | None = None,
+    dry_run: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """(Re)write every custom-parameter curve into the raw cache.
+
+    With ``dry_run`` nothing is written; the summary says what would be computed.
+    """
+    import time
+
+    from . import td_custom_parameters as tcp  # local import
+
+    proj_dir = Path(project_dir).expanduser()
+    raw_path = Path(raw_db_path).expanduser()
+    rows = [dict(item) for item in definitions] if definitions is not None else tcp.load_definitions(proj_dir)
+    signature = tcp.definitions_signature(rows)
+    plan = tcp.DefinitionPlan(rows)
+    summary: dict[str, object] = {
+        "definitions": len(plan.rows),
+        "curves_written": 0,
+        "curves_removed": 0,
+        "results": [],
+        "skipped": [],
+        "problems": list(plan.problems),
+        "signature": signature,
+        "dry_run": bool(dry_run),
+    }
+    if not raw_path.exists():
+        summary["problems"] = list(plan.problems) + ["The project cache has not been built yet. Run Update Project first."]
+        return summary
+    started = time.perf_counter()
+    computed_epoch_ns = time.time_ns()
+    with closing(sqlite3.connect(str(raw_path))) as raw_conn:
+        _ensure_test_data_raw_cache_tables(raw_conn)
+        _td_custom_parameters_ensure_track_table(raw_conn)
+        if not dry_run:
+            summary["curves_removed"] = _td_custom_parameters_clear_from_raw_cache(raw_conn)
+        if plan.rows:
+            if not dry_run:
+                _td_emit_progress(progress_cb, f"Computing {len(plan.rows)} custom parameter definition(s)")
+            display_name = _td_custom_parameters_display_resolver(proj_dir, impl_db, workbook_path)
+            observations = _td_custom_parameters_load_observations(raw_conn, display_name)
+            tables_ready: set[str] = set()
+            catalog_done: set[tuple[str, str]] = set()
+            written = 0
+
+            def _write(obs: Mapping[str, object], definition: Mapping[str, object], out_x, out_y, out_x_json: str) -> None:
+                nonlocal written
+                run_name = str(obs.get("run_name") or "")
+                obs_id = str(obs.get("observation_id") or "")
+                name = str(definition.get("name") or "")
+                x_name = str(definition.get("_x_name") or "")
+                x_json_text = out_x_json or json.dumps(out_x.tolist())
+                y_json_text = json.dumps(out_y.tolist())
+                n_points = int(out_y.size)
+                table_name = _td_raw_curve_table_name(run_name, name)
+                if table_name not in tables_ready:
+                    raw_conn.execute(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {_quote_ident(table_name)} (
+                            observation_id TEXT PRIMARY KEY,
+                            serial TEXT NOT NULL,
+                            program_title TEXT,
+                            source_run_name TEXT,
+                            x_json TEXT NOT NULL,
+                            y_json TEXT NOT NULL,
+                            n_points INTEGER NOT NULL,
+                            source_mtime_ns INTEGER,
+                            computed_epoch_ns INTEGER NOT NULL
+                        )
+                        """
+                    )
+                    tables_ready.add(table_name)
+                raw_conn.execute(
+                    """
+                    INSERT OR REPLACE INTO td_curves_raw
+                    (run_name, y_name, x_name, observation_id, serial, x_json, y_json, n_points, source_mtime_ns, computed_epoch_ns, program_title, source_run_name)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_name,
+                        name,
+                        x_name,
+                        obs_id,
+                        str(obs.get("serial") or ""),
+                        x_json_text,
+                        y_json_text,
+                        n_points,
+                        obs.get("source_mtime_ns"),
+                        computed_epoch_ns,
+                        str(obs.get("program_title") or ""),
+                        str(obs.get("source_run_name") or run_name),
+                    ),
+                )
+                raw_conn.execute(
+                    f"""
+                    INSERT OR REPLACE INTO {_quote_ident(table_name)}
+                    (observation_id, serial, program_title, source_run_name, x_json, y_json, n_points, source_mtime_ns, computed_epoch_ns)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        obs_id,
+                        str(obs.get("serial") or ""),
+                        str(obs.get("program_title") or ""),
+                        str(obs.get("source_run_name") or run_name),
+                        x_json_text,
+                        y_json_text,
+                        n_points,
+                        obs.get("source_mtime_ns"),
+                        computed_epoch_ns,
+                    ),
+                )
+                raw_conn.execute(
+                    f"""
+                    INSERT OR REPLACE INTO {TD_CUSTOM_PARAMETER_TRACK_TABLE}
+                    (run_name, y_name, x_name, observation_id, computed_epoch_ns)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (run_name, name, x_name, obs_id, computed_epoch_ns),
+                )
+                if (run_name, name) not in catalog_done:
+                    catalog_done.add((run_name, name))
+                    units = str(definition.get("units") or "")
+                    raw_conn.execute(
+                        "INSERT OR REPLACE INTO td_columns_raw(run_name, name, units, kind) VALUES (?, ?, ?, ?)",
+                        (run_name, name, units, "y"),
+                    )
+                    raw_conn.execute(
+                        """
+                        INSERT OR REPLACE INTO td_raw_curve_catalog
+                        (run_name, parameter_name, units, x_axis_kind, table_name, display_name, source_kind, computed_epoch_ns)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_name,
+                            name,
+                            units,
+                            x_name,
+                            table_name,
+                            str(obs.get("run_display_name") or run_name),
+                            TD_CUSTOM_PARAMETER_SOURCE_KIND,
+                            computed_epoch_ns,
+                        ),
+                    )
+                written += 1
+
+            computed = _td_custom_parameters_compute(
+                raw_conn,
+                plan,
+                observations,
+                on_result=None if dry_run else _write,
+            )
+            summary["results"] = list(computed.get("results") or [])
+            summary["skipped"] = list(computed.get("skipped") or [])
+            summary["curves_written"] = written
+        if not dry_run:
+            raw_conn.execute(
+                "INSERT OR REPLACE INTO td_raw_meta(key, value) VALUES (?, ?)",
+                (TD_CUSTOM_PARAMETER_SIGNATURE_META_KEY, signature),
+            )
+            raw_conn.commit()
+    summary["elapsed_s"] = round(time.perf_counter() - started, 3)
+    if not dry_run and (plan.rows or summary["curves_removed"]):
+        _td_emit_progress(
+            progress_cb,
+            "Custom parameters applied "
+            + f"in {float(summary['elapsed_s']):.3f}s (definitions={len(plan.rows)}, curves={int(summary['curves_written'] or 0)})",
+        )
+    return summary
+
+
+def _td_custom_parameters_need_calc_refresh(project_dir: Path, *, mode: object) -> bool:
+    """True when the calculated cache does not yet reflect the saved definitions."""
+    from . import td_custom_parameters as tcp  # local import
+
+    proj_dir = Path(project_dir).expanduser()
+    raw_path = td_raw_cache_db_path_for(proj_dir)
+    if not raw_path.exists():
+        return False
+    signature = tcp.definitions_signature(tcp.load_definitions(proj_dir))
+    applied = ""
+    tracked = 0
+    try:
+        with closing(sqlite3.connect(str(raw_path))) as raw_conn:
+            row = raw_conn.execute(
+                "SELECT value FROM td_raw_meta WHERE key=? LIMIT 1",
+                (TD_CUSTOM_PARAMETER_SIGNATURE_META_KEY,),
+            ).fetchone()
+            applied = str(row[0] or "").strip() if row and row[0] is not None else ""
+            tracked = len(_td_custom_parameters_tracked_keys(raw_conn))
+    except Exception:
+        applied = ""
+    if str(mode or "").strip().lower() == "full_rebuild":
+        # A full rebuild rewrites the raw curves without the derived ones.
+        return bool(signature) or tracked > 0
+    return signature != applied
+
+
+def td_custom_parameter_builder_context(
+    project_dir: Path,
+    workbook_path: Path | None = None,
+) -> dict[str, object]:
+    """Everything the Custom Parameters tab needs: definitions, serials, input names."""
+    from . import td_custom_parameters as tcp  # local import
+
+    proj_dir = Path(project_dir).expanduser()
+    impl_db = proj_dir / EIDAT_PROJECT_IMPLEMENTATION_DB
+    raw_path = td_raw_cache_db_path_for(proj_dir)
+    definitions = tcp.load_definitions(proj_dir)
+    serials: set[str] = set()
+    parameters: dict[str, dict[str, object]] = {}
+    cache_ready = False
+    if raw_path.exists():
+        try:
+            with closing(sqlite3.connect(str(raw_path))) as raw_conn:
+                _ensure_test_data_raw_cache_tables(raw_conn)
+                _td_custom_parameters_ensure_track_table(raw_conn)
+                tracked_names = {
+                    (run_name, y_name) for run_name, y_name, _x, _obs, _epoch in _td_custom_parameters_tracked_keys(raw_conn)
+                }
+                units_by_name: dict[str, str] = {}
+                for run_name, parameter_name, units in raw_conn.execute(
+                    "SELECT run_name, parameter_name, COALESCE(units, '') FROM td_raw_curve_catalog"
+                ).fetchall():
+                    if (str(run_name or ""), str(parameter_name or "")) in tracked_names:
+                        continue
+                    if str(units or "").strip():
+                        units_by_name.setdefault(str(parameter_name or "").strip(), str(units or "").strip())
+                display_name = _td_custom_parameters_display_resolver(
+                    proj_dir,
+                    impl_db if impl_db.exists() else None,
+                    workbook_path,
+                )
+                for run_name, y_name, program_title, serial in raw_conn.execute(
+                    "SELECT DISTINCT run_name, y_name, COALESCE(program_title, ''), serial FROM td_curves_raw"
+                ).fetchall():
+                    serial_text = str(serial or "").strip()
+                    raw_text = str(y_name or "").strip()
+                    if serial_text:
+                        serials.add(serial_text)
+                    if not raw_text or (str(run_name or ""), raw_text) in tracked_names:
+                        continue
+                    shown = display_name(raw_text, str(program_title or ""), serial_text) or raw_text
+                    entry = parameters.setdefault(
+                        _td_param_norm_name(shown),
+                        {"name": shown, "units": "", "raw_names": set()},
+                    )
+                    cast(set[str], entry["raw_names"]).add(raw_text)
+                    if not entry["units"] and units_by_name.get(raw_text):
+                        entry["units"] = units_by_name[raw_text]
+                cache_ready = bool(serials)
+        except Exception:
+            cache_ready = False
+    return {
+        "path": str(tcp.custom_parameters_path(proj_dir)),
+        "definitions": definitions,
+        "serials": sorted(serials, key=str.casefold),
+        "parameters": [
+            {
+                "name": str(entry["name"]),
+                "units": str(entry["units"]),
+                "raw_names": sorted(cast(set[str], entry["raw_names"]), key=str.casefold),
+            }
+            for entry in sorted(parameters.values(), key=lambda item: str(item["name"]).casefold())
+        ],
+        "functions": dict(tcp.TD_CUSTOM_PARAMETER_FUNCTIONS),
+        "cache_ready": cache_ready,
+    }
+
+
+def _td_custom_parameters_validation_errors(
+    project_dir: Path,
+    workbook_path: Path | None,
+    definitions: Sequence[Mapping[str, object]] | None,
+) -> list[str]:
+    from . import td_custom_parameters as tcp  # local import
+
+    context = td_custom_parameter_builder_context(project_dir, workbook_path)
+    source_names: list[str] | None = None
+    if bool(context.get("cache_ready")):
+        source_names = []
+        for item in cast(list[dict[str, object]], context.get("parameters") or []):
+            source_names.append(str(item.get("name") or ""))
+            source_names.extend(str(value) for value in cast(list[str], item.get("raw_names") or []))
+    return tcp.validate_definitions(definitions, source_parameter_names=source_names)
+
+
+def td_check_custom_parameters(
+    project_dir: Path,
+    workbook_path: Path | None,
+    definitions: Sequence[Mapping[str, object]] | None,
+) -> dict[str, object]:
+    """Dry run for the builder: what each definition resolves to, without writing."""
+    proj_dir = Path(project_dir).expanduser()
+    errors = _td_custom_parameters_validation_errors(proj_dir, workbook_path, definitions)
+    if errors:
+        return {"errors": errors, "results": [], "skipped": [], "problems": []}
+    impl_db = proj_dir / EIDAT_PROJECT_IMPLEMENTATION_DB
+    summary = _td_custom_parameters_apply_to_raw_cache(
+        proj_dir,
+        td_raw_cache_db_path_for(proj_dir),
+        impl_db=impl_db if impl_db.exists() else None,
+        workbook_path=workbook_path,
+        definitions=definitions,
+        dry_run=True,
+    )
+    summary["errors"] = []
+    return summary
+
+
+def save_td_custom_parameters(
+    project_dir: Path,
+    definitions: Sequence[Mapping[str, object]] | None,
+    *,
+    workbook_path: Path | None = None,
+) -> list[dict[str, object]]:
+    """Validate and store the definitions. They take effect on the next apply / Update Project."""
+    from . import td_custom_parameters as tcp  # local import
+
+    errors = _td_custom_parameters_validation_errors(project_dir, workbook_path, definitions)
+    if errors:
+        raise RuntimeError("Custom parameters were not saved:\n- " + "\n- ".join(errors))
+    return tcp.save_definitions(project_dir, definitions)
+
+
+def td_apply_custom_parameters(
+    project_dir: Path,
+    workbook_path: Path,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Recompute the saved custom parameters and refresh the calculated cache.
+
+    Reuses the existing raw cache, so it does not re-read the source files.
+    """
+    proj_dir = Path(project_dir).expanduser()
+    wb_path = Path(workbook_path).expanduser()
+    db_path = proj_dir / EIDAT_PROJECT_IMPLEMENTATION_DB
+    calc_payload = _rebuild_test_data_project_calc_cache_from_raw(db_path, wb_path, progress_cb=progress_cb)
+    summary = dict(calc_payload.get("custom_parameters") or {})
+    if str(summary.get("error") or "").strip():
+        raise RuntimeError(f"Custom parameters could not be applied: {summary.get('error')}")
+    repo_parameter_rows = load_td_repo_parameter_mappings(proj_dir, workbook_path=wb_path, db_path=db_path)
+    td_rebuild_project_parameter_units_catalog(proj_dir, repo_parameter_rows)
+    refresh_td_parameter_runtime_cache(proj_dir, wb_path, db_path, progress_cb=progress_cb)
+    return {"custom_parameters": summary, "calc": dict(calc_payload)}
 
 
 def _validate_test_data_project_cache_for_update(project_dir: Path, workbook_path: Path) -> Path:
@@ -20877,6 +21672,20 @@ def sync_test_data_project_cache(
     payload["workbook"] = str(payload.get("workbook") or wb_path)
     payload["counts"] = dict(payload.get("counts") or state.get("counts") or {})
     payload["reason"] = str(payload.get("reason") or refresh_reason).strip()
+    if _td_custom_parameters_need_calc_refresh(proj_dir, mode=payload.get("mode")):
+        # The full rebuild computes metrics while ingesting, and a no-op update
+        # computes nothing, so neither has seen new / edited custom parameters.
+        _td_emit_progress(progress_cb, "Applying custom parameters")
+        try:
+            custom_calc_payload = _rebuild_test_data_project_calc_cache_from_raw(
+                db_path,
+                wb_path,
+                progress_cb=progress_cb,
+            )
+            payload["custom_parameters"] = dict(custom_calc_payload.get("custom_parameters") or {})
+        except Exception as exc:
+            payload["custom_parameters"] = {"error": str(exc)}
+            _td_emit_progress(progress_cb, f"Custom parameters skipped: {exc}")
     runtime_db_path = Path(str(payload.get("db_path") or db_path)).expanduser()
     repo_parameter_rows = load_td_repo_parameter_mappings(
         proj_dir,
