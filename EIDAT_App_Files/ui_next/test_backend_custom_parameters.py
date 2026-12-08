@@ -223,6 +223,145 @@ class TestCustomParametersRawCache(unittest.TestCase):
                 self.assertEqual(len(self._curves(raw_path, "thrust")), 4)
 
 
+class TestCustomParameterLinks(TestCustomParametersRawCache):
+    """Serials and measured parameters are linked to the latest saved project state."""
+
+    SOURCES = [
+        {"name": "Chamber Pressure", "raw_names": ["Pc", "Chamber Press"]},
+        {"name": "Thrust", "raw_names": ["thrust"]},
+    ]
+
+    @staticmethod
+    def _mappings(pressure_name: str) -> list[dict[str, object]]:
+        return [
+            {"program_title": "Program A", "ingested_parameter": "Pc", "displayed_parameter": pressure_name},
+            {"program_title": "Program B", "ingested_parameter": "Chamber Press", "displayed_parameter": pressure_name},
+            {"program_title": "", "ingested_parameter": "thrust", "displayed_parameter": "Thrust"},
+            {"program_title": "", "ingested_parameter": "mdot", "displayed_parameter": "Mass Flow", "preferred_units": "lbm/s"},
+            {"program_title": "", "ingested_parameter": "Cf", "displayed_parameter": "Cf"},
+        ]
+
+    def test_rewrite_references(self) -> None:
+        self.assertEqual(
+            tcp.rewrite_references("[Thrust] / ([chamber pressure]*A_throat) + sqrt(Thrust)", {"Chamber Pressure": "Pc", "thrust": "F"}),
+            "[F] / ([Pc]*A_throat) + sqrt([F])",
+        )
+        self.assertEqual(tcp.rewrite_references("max(a, 1e5) * pi", {"max": "x", "e5": "x", "pi": "x"}), "max(a, 1e5) * pi")
+
+    def test_relink_records_links_and_follows_renames(self) -> None:
+        rows, changes = tcp.relink_definitions(
+            [
+                {"name": "A_throat", "kind": "constant", "value": 2.0},
+                {"name": "Cf", "kind": "equation", "expression": "[Thrust] / ([Chamber Pressure] * [A_throat])"},
+            ],
+            self.SOURCES,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(
+            rows[1]["links"],
+            {
+                "thrust": {"name": "Thrust", "raw_names": ["thrust"]},
+                "chamberpressure": {"name": "Chamber Pressure", "raw_names": ["Chamber Press", "Pc"]},
+            },
+        )
+        self.assertEqual(rows[0]["links"], {})
+
+        renamed = [{"name": "P Chamber", "raw_names": ["Pc", "Chamber Press"]}, self.SOURCES[1]]
+        rows, changes = tcp.relink_definitions(rows, renamed)
+        self.assertEqual(rows[1]["expression"], "[Thrust] / ([P Chamber] * [A_throat])")
+        self.assertEqual(sorted(rows[1]["links"]), ["pchamber", "thrust"])
+        self.assertEqual(len(changes), 1)
+        self.assertIn("[P Chamber]", changes[0])
+        # Stable once followed, and untouched when the list of measured parameters is unknown.
+        self.assertEqual(tcp.relink_definitions(rows, renamed)[1], [])
+        kept, changes = tcp.relink_definitions(rows, [])
+        self.assertEqual((kept[1]["expression"], kept[1]["links"], changes), (rows[1]["expression"], rows[1]["links"], []))
+        # Split into two different names: ambiguous, so the equation is left alone.
+        split = [{"name": "Pc A", "raw_names": ["Pc"]}, {"name": "Pc B", "raw_names": ["Chamber Press"]}, self.SOURCES[1]]
+        kept, changes = tcp.relink_definitions(rows, split)
+        self.assertEqual((kept[1]["expression"], changes), (rows[1]["expression"], []))
+        self.assertIn("pchamber", kept[1]["links"])
+
+    def test_lists_come_from_saved_state_and_equations_follow_saved_renames(self) -> None:
+        from unittest import mock
+
+        definitions = [
+            {"name": "A_throat", "kind": "constant", "value": 2.0},
+            {"name": "Cf", "kind": "equation", "expression": "[Thrust] / ([Chamber Pressure] * [A_throat])"},
+        ]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            raw_path = self._build_raw(root)
+            saved_names = {"pressure": "Chamber Pressure"}
+            with mock.patch.object(
+                be, "load_td_repo_parameter_mappings", side_effect=lambda *_a, **_k: self._mappings(saved_names["pressure"])
+            ), mock.patch.object(be, "_td_custom_parameters_saved_serials", return_value={"SN1", "SN4"}):
+                context = be.td_custom_parameter_builder_context(root, None)
+                self.assertEqual(context["serials"], ["SN1", "SN2", "SN3", "SN4"])
+                self.assertEqual(context["pending_serials"], ["SN4"], "saved in the project, not in the cache yet")
+                listed = {item["name"]: item for item in context["parameters"]}
+                self.assertEqual(sorted(listed), ["Cf", "Chamber Pressure", "Mass Flow", "Thrust"])
+                self.assertEqual(listed["Chamber Pressure"]["raw_names"], ["Chamber Press", "Pc"])
+                self.assertTrue(listed["Thrust"]["in_cache"])
+                self.assertEqual((listed["Mass Flow"]["in_cache"], listed["Mass Flow"]["units"]), (False, "lbm/s"))
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    be.save_td_custom_parameters(
+                        root, [{"name": "Bad", "kind": "equation", "expression": "[Thrust] * [Nope]"}]
+                    )
+                self.assertIn("'Nope' is not a known parameter", str(ctx.exception))
+
+                saved = be.save_td_custom_parameters(root, definitions)
+                self.assertEqual(sorted(saved[1]["links"]), ["chamberpressure", "thrust"])
+                # Its own name in the saved mappings (written there after an earlier apply) is not a source.
+                context = be.td_custom_parameter_builder_context(root, None)
+                self.assertNotIn("Cf", [item["name"] for item in context["parameters"]])
+                be._td_custom_parameters_apply_to_raw_cache(root, raw_path)
+                before = self._curves(raw_path, "Cf")
+                self.assertEqual(set(before), {"a_pm", "a_ss", "b_pm"})
+
+                # The measured parameter is renamed and saved; nothing is applied yet.
+                saved_names["pressure"] = "P Chamber"
+                check = be.td_check_custom_parameters(root, None, be.load_td_custom_parameters(root))
+                self.assertEqual(check["errors"], [])
+                self.assertEqual({item["name"]: item["sequences"] for item in check["results"]}["Cf"], 3)
+                self.assertIn("Chamber Pressure", be.load_td_custom_parameters(root)[1]["expression"], "Check must not write")
+
+                summary = be._td_custom_parameters_apply_to_raw_cache(root, raw_path)
+                self.assertEqual(len(summary["relinked"]), 1)
+                self.assertEqual(self._curves(raw_path, "Cf"), before)
+                stored = be.load_td_custom_parameters(root)
+                self.assertEqual(stored[1]["expression"], "[Thrust] / ([P Chamber] * [A_throat])")
+
+                saved_names["pressure"] = "Pc"
+                context = be.td_custom_parameter_builder_context(root, None)
+                self.assertEqual(len(context["relinked"]), 1)
+                self.assertEqual(context["definitions"][1]["expression"], "[Thrust] / ([Pc] * [A_throat])")
+                self.assertEqual(be.load_td_custom_parameters(root)[1]["expression"], "[Thrust] / ([Pc] * [A_throat])")
+
+                # Without a cache the pick lists still come from the saved settings.
+                context = be.td_custom_parameter_builder_context(root / "no_cache_project", None)
+                self.assertFalse(context["cache_ready"])
+                self.assertEqual(context["serials"], ["SN1", "SN4"])
+                self.assertEqual([item["name"] for item in context["parameters"]], ["Cf", "Mass Flow", "Pc", "Thrust"])
+                self.assertFalse(any(item["in_cache"] for item in context["parameters"]))
+
+    def test_saved_serials_use_the_saved_project_selection(self) -> None:
+        from unittest import mock
+
+        docs = [
+            {"metadata_rel": "a/meta.json", "serial_number": "SN8"},
+            {"metadata_rel": "b/meta.json", "serial_number": "SN9"},
+            {"metadata_rel": "c/meta.json", "serial_number": "SN10"},
+        ]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            with mock.patch.object(be, "_project_selected_metadata_rels", return_value={"A/meta.json", "c/meta.json"}), \
+                    mock.patch.object(be, "_td_project_global_repo", return_value=root), \
+                    mock.patch.object(be, "read_eidat_index_documents", return_value=docs):
+                self.assertEqual(be._td_custom_parameters_saved_serials(root, None, None), {"SN8", "SN10"})
+
+
 @unittest.skipUnless(_have_openpyxl(), "openpyxl not installed")
 class TestCustomParametersInProjectCache(unittest.TestCase):
     THRUST = {"SN1": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0], "SN2": [12.0, 24.0, 36.0, 48.0, 60.0, 72.0]}
@@ -346,9 +485,21 @@ class TestCustomParametersInProjectCache(unittest.TestCase):
             self.assertEqual(by_name["Cf"]["serials"], ["SN1", "SN2"])
             self.assertEqual(self._metric(root, "td_metrics_calc", "Cf"), {}, "Check must not write")
 
+            self.assertFalse(be.td_custom_parameters_pending(root))
             be.save_td_custom_parameters(root, self.DEFINITIONS, workbook_path=wb_path)
+            self.assertTrue(be.td_custom_parameters_pending(root), "saved but not in the cache yet")
             be.td_apply_custom_parameters(root, wb_path)
+            self.assertFalse(be.td_custom_parameters_pending(root))
             self.assertEqual(set(self._metric(root, "td_metrics_calc", "Cf")), {"SN1", "SN2"})
+            # Every Trend / Analyze selector lists them once applied.
+            db_path = root / be.EIDAT_PROJECT_IMPLEMENTATION_DB
+            runtime = be.td_load_parameter_runtime_context(root, db_path)
+            for surface in ("metrics", "performance", "curves"):
+                shown = {str(o.get("display_name")) for o in be.td_build_parameter_selector_options(runtime, surface=surface)}
+                self.assertTrue({"A_throat", "Cf"} <= shown, surface)
+            for lister in (be.td_list_metric_y_columns, be.td_list_raw_y_columns, be.td_list_y_columns):
+                self.assertTrue({"A_throat", "Cf"} <= {str(c["name"]) for c in lister(db_path, "RunA")}, lister.__name__)
+            self.assertTrue({"A_throat", "Cf"} <= {str(c["name"]) for c in be.td_list_curve_y_columns(db_path, "RunA", "Time")})
             # Custom names are not offered as "source" names once applied.
             context = be.td_custom_parameter_builder_context(root, wb_path)
             self.assertEqual([item["name"] for item in context["parameters"]], ["feed pressure", "thrust"])

@@ -16,10 +16,11 @@ if str(APP_ROOT) not in sys.path:
 try:
     from PySide6 import QtWidgets
     from ui_next import backend as be
-    from ui_next.qt_main import ProjectTaskWorker, TDCustomParameterBuilderWidget, TDParameterNormalizationDialog
+    from ui_next.qt_main import MainWindow, ProjectTaskWorker, TDCustomParameterBuilderWidget, TDParameterNormalizationDialog
 except Exception:  # pragma: no cover - optional dependency guard for local runs
     QtWidgets = None  # type: ignore[assignment]
     be = None  # type: ignore[assignment]
+    MainWindow = None  # type: ignore[assignment]
     ProjectTaskWorker = None  # type: ignore[assignment]
     TDCustomParameterBuilderWidget = None  # type: ignore[assignment]
     TDParameterNormalizationDialog = None  # type: ignore[assignment]
@@ -103,7 +104,7 @@ class TestCustomParameterBuilderWidget(unittest.TestCase):
         self.assertFalse(widget.dirty)
         self.assertEqual(widget.ed_name.text(), "A_throat")
         widget.btn_duplicate.click()
-        widget.cb_serial.setEditText("SN2")
+        widget.cb_serial.setCurrentIndex(widget.cb_serial.findData("SN2"))
         widget.ed_value.setText("2.5")
         widget._on_form_edited()
         rows = widget.definitions()
@@ -171,11 +172,72 @@ class TestCustomParameterBuilderWidget(unittest.TestCase):
             widget.btn_new_constant.click()
             widget.ed_name.setText("A_throat")
             widget.ed_value.setText("1.5")
-            widget.cb_serial.setEditText("SN7")
             widget._on_form_edited()
+            self.assertFalse(widget.cb_serial.isEditable(), "serials are picked, not typed")
             self.assertTrue(widget.save())
             stored = be.load_td_custom_parameters(Path(td))
-            self.assertEqual([(row["name"], row["value"], row["serial"]) for row in stored], [("A_throat", 1.5, "SN7")])
+            self.assertEqual([(row["name"], row["value"], row["serial"]) for row in stored], [("A_throat", 1.5, "")])
+
+            # A saved serial that the project no longer lists is kept, and flagged.
+            be.save_td_custom_parameters(Path(td), [dict(stored[0], serial="SN7")])
+            widget.reload()
+            self.assertEqual(widget.cb_serial.currentData(), "SN7")
+            self.assertIn("not in project", widget.cb_serial.currentText())
+            widget.ed_value.setText("2")
+            widget._on_form_edited()
+            self.assertEqual(widget.definitions()[0]["serial"], "SN7")
+
+    def test_references_are_picked_and_stay_linked(self) -> None:
+        context = _context(
+            [
+                {"id": "a1", "name": "A_throat", "kind": "constant", "value": 1.0, "serial": "", "run_type": "all", "enabled": True},
+                {"id": "c1", "name": "Cf", "kind": "equation", "expression": "[Thrust] / [A_throat]", "serial": "",
+                 "run_type": "all", "enabled": True},
+            ]
+        )
+        context["serials"] = ["SN1", "SN2", "SN3"]
+        context["pending_serials"] = ["SN3"]
+        context["parameters"].append({"name": "Mass Flow", "units": "lbm/s", "raw_names": ["mdot"], "in_cache": False})
+        with patch("ui_next.qt_main.be.td_custom_parameter_builder_context", return_value=context) as loader:
+            widget = TDCustomParameterBuilderWidget(Path("."), Path("dummy.xlsx"))
+            self.addCleanup(widget.deleteLater)
+            self.assertEqual(widget.cb_serial.itemText(3), "SN3  (not in cache yet)")
+            self.assertEqual(widget.cb_serial.itemData(3), "SN3")
+
+            widget.tbl.selectRow(1)
+            labels = [widget.list_params.item(i).text() for i in range(widget.list_params.count())]
+            self.assertIn("Mass Flow  (lbm/s, saved, not in cache yet)", labels)
+            self.assertIn("Linked: Thrust, A_throat", widget.lbl_links.text())
+            self.assertNotIn("Not found", widget.lbl_links.text())
+
+            # Typing "[" then picking completes the reference instead of typing the name.
+            widget.ed_expression.setPlainText("[Thrust] / [A_throat] * [ma")
+            cursor = widget.ed_expression.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            widget.ed_expression.setTextCursor(cursor)
+            self.assertEqual(widget.ed_expression.open_reference_prefix(), "ma")
+            widget.ed_expression.insert_reference("Mass Flow")
+            self.assertEqual(widget.definitions()[1]["expression"], "[Thrust] / [A_throat] * [Mass Flow]")
+            self.assertIsNone(widget.ed_expression.open_reference_prefix())
+            widget.ed_expression.insertPlainText(" + [Nope]")
+            self.assertIn("Not found: Nope", widget.lbl_links.text())
+
+            # Renaming a custom parameter keeps the equations that use it linked.
+            widget.tbl.selectRow(0)
+            widget.ed_name.setText("Throat Area")
+            widget._on_form_edited()
+            widget._on_name_committed()
+            self.assertEqual(widget.definitions()[1]["expression"], "[Thrust] / [Throat Area] * [Mass Flow] + [Nope]")
+
+            # Saving the Source Parameters tab re-links the unsaved rows against the new saved names.
+            renamed = dict(context, definitions=[dict(row) for row in widget.definitions()], relinked=["'Cf': [Thrust] now follows [F]"])
+            renamed["definitions"][1]["expression"] = "[F] / [Throat Area] * [Mass Flow] + [Nope]"
+            loader.return_value = renamed
+            widget.refresh_links()
+            self.assertEqual(loader.call_args.kwargs["definitions"][1]["expression"], "[Thrust] / [Throat Area] * [Mass Flow] + [Nope]")
+            self.assertTrue(widget.dirty)
+            self.assertEqual(widget.definitions()[1]["expression"], renamed["definitions"][1]["expression"])
+            self.assertIn("now follows [F]", widget.txt_result.toPlainText())
 
 
 @unittest.skipIf(QtWidgets is None or TDParameterNormalizationDialog is None, "PySide6 is required")
@@ -210,6 +272,46 @@ class TestProjectParametersDialogCustomTab(unittest.TestCase):
         with patch.object(QtWidgets.QMessageBox, "question", return_value=QtWidgets.QMessageBox.StandardButton.Discard):
             dialog._act_close()
         self.assertFalse(dialog.isVisible())
+
+
+@unittest.skipIf(QtWidgets is None or TDCustomParameterBuilderWidget is None, "PySide6 is required")
+class TestPendingCustomParametersAreApplied(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_pending_definitions_are_applied_before_the_plotter_opens(self) -> None:
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.deleteLater)
+        summary = {"custom_parameters": {"results": [{"name": "A_throat", "sequences": 4}, {"name": "Cf", "sequences": 0}]}}
+        with patch("ui_next.qt_main.be.td_custom_parameters_pending", return_value=False), \
+                patch("ui_next.qt_main.be.td_apply_custom_parameters") as apply:
+            self.assertFalse(MainWindow._apply_pending_td_custom_parameters(host, Path("."), Path("x.xlsx")))
+        apply.assert_not_called()
+
+        with patch("ui_next.qt_main.be.td_custom_parameters_pending", return_value=True), \
+                patch("ui_next.qt_main.be.td_apply_custom_parameters", return_value=summary) as apply,                 patch.object(ProjectTaskWorker, "start", _start_worker_sync), \
+                patch.object(QtWidgets.QMessageBox, "information") as info:
+            self.assertTrue(MainWindow._apply_pending_td_custom_parameters(host, Path("."), Path("x.xlsx")))
+        apply.assert_called_once()
+        self.assertIn("Cf", info.call_args[0][2])
+        self.assertNotIn("A_throat", info.call_args[0][2])
+
+        with patch("ui_next.qt_main.be.td_custom_parameters_pending", return_value=True), \
+                patch("ui_next.qt_main.be.td_apply_custom_parameters", side_effect=RuntimeError("cache locked")), \
+                patch.object(ProjectTaskWorker, "start", _start_worker_sync), \
+                patch.object(QtWidgets.QMessageBox, "warning") as warning:
+            self.assertFalse(MainWindow._apply_pending_td_custom_parameters(host, Path("."), Path("x.xlsx")))
+        self.assertIn("cache locked", warning.call_args[0][2])
+
+        opened: list[str] = []
+        with patch("ui_next.qt_main.be.validate_test_data_project_cache_for_open", return_value=Path("x.sqlite3")), \
+                patch("ui_next.qt_main.be._xlsx_file_problem", return_value=""), \
+                patch("ui_next.qt_main.be.inspect_test_data_trend_open_status", return_value={"snapshot_exists": True}), \
+                patch.object(MainWindow, "_apply_pending_td_custom_parameters", side_effect=lambda *_a: opened.append("apply")), \
+                patch.object(MainWindow, "_open_test_data_trend_dialog", side_effect=lambda *_a, **_k: opened.append("open")):
+            MainWindow._open_test_data_trend_dialog_with_preopen_gate(host, {"folder": ".", "workbook": "x.xlsx"})
+        self.assertEqual(opened, ["apply", "open"])
 
 
 if __name__ == "__main__":

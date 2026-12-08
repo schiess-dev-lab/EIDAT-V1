@@ -312,7 +312,144 @@ def normalize_definition(raw: Mapping[str, object] | None) -> dict[str, object]:
         "run_type": normalize_run_type(item.get("run_type")),
         "enabled": bool(item.get("enabled", True)),
         "notes": str(item.get("notes") or "").strip(),
+        # Equation references that point at a measured parameter (see relink_definitions).
+        "links": normalize_links(item.get("links")),
     }
+
+
+def normalize_links(raw: object) -> dict[str, dict[str, object]]:
+    """``norm_name(reference) -> {"name": displayed name, "raw_names": [source names]}``."""
+    links: dict[str, dict[str, object]] = {}
+    if not isinstance(raw, Mapping):
+        return links
+    for key, value in raw.items():
+        if not isinstance(value, Mapping):
+            continue
+        name = str(value.get("name") or "").strip()
+        ref_key = norm_name(key) or norm_name(name)
+        raw_names = sorted(
+            {str(item).strip() for item in (value.get("raw_names") or []) if str(item).strip()},
+            key=str.casefold,
+        )
+        if ref_key and name:
+            links[ref_key] = {"name": name, "raw_names": raw_names}
+    return links
+
+
+_BARE_NAME_RE = re.compile(r"(?<![\w.])([A-Za-z_]\w*)(?!\s*\()")
+
+
+def rewrite_references(expression: object, renames: Mapping[str, object] | None) -> str:
+    """Point references at new names. ``renames`` maps ``norm_name(old)`` -> new name."""
+    source = str(expression or "")
+    wanted = {
+        norm_name(old): str(new).strip()
+        for old, new in dict(renames or {}).items()
+        if norm_name(old) and str(new).strip()
+    }
+    if not source or not wanted:
+        return source
+    reserved = set(TD_CUSTOM_PARAMETER_FUNCTIONS) | set(TD_CUSTOM_PARAMETER_CONSTANTS)
+
+    def _bare(match: re.Match) -> str:
+        identifier = str(match.group(1))
+        new_name = None if identifier in reserved else wanted.get(norm_name(identifier))
+        return f"[{new_name}]" if new_name else identifier
+
+    parts: list[str] = []
+    position = 0
+    for match in _BRACKET_RE.finditer(source):
+        parts.append(_BARE_NAME_RE.sub(_bare, source[position:match.start()]))
+        new_name = wanted.get(norm_name(match.group(1)))
+        parts.append(f"[{new_name}]" if new_name else match.group(0))
+        position = match.end()
+    parts.append(_BARE_NAME_RE.sub(_bare, source[position:]))
+    return "".join(parts)
+
+
+def relink_definitions(
+    definitions: Sequence[Mapping[str, object]] | None,
+    source_parameters: Sequence[Mapping[str, object]] | None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Tie equation references to the measured parameters they name.
+
+    ``source_parameters`` is the current list of measured parameters, each
+    ``{"name": displayed name, "raw_names": [source names]}``. Every reference
+    that names one of them is recorded in the definition's ``links`` together
+    with the source names behind it. When a linked displayed name has since been
+    renamed, the equation is rewritten to the new name. Returns the definitions
+    and one user-facing line per rewritten reference.
+    """
+    rows = [normalize_definition(item) for item in (definitions or [])]
+    by_display: dict[str, dict[str, object]] = {}
+    by_raw: dict[str, list[dict[str, object]]] = {}
+    for item in source_parameters or []:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        key = norm_name(name)
+        if not key:
+            continue
+        entry = by_display.setdefault(key, {"name": name, "raw_names": set()})
+        for raw_name in item.get("raw_names") or []:
+            raw_text = str(raw_name or "").strip()
+            if not raw_text:
+                continue
+            entry["raw_names"].add(raw_text)  # type: ignore[union-attr]
+            bucket = by_raw.setdefault(norm_name(raw_text), [])
+            if entry not in bucket:
+                bucket.append(entry)
+    changes: list[str] = []
+    if not by_display:
+        return rows, changes
+    custom_keys = {norm_name(row["name"]) for row in rows if norm_name(row["name"])}
+
+    def _link(entry: Mapping[str, object]) -> dict[str, object]:
+        return {
+            "name": str(entry["name"]),
+            "raw_names": sorted(entry["raw_names"], key=str.casefold),  # type: ignore[arg-type]
+        }
+
+    for row in rows:
+        if row["kind"] != TD_CUSTOM_KIND_EQUATION:
+            row["links"] = {}
+            continue
+        try:
+            compiled = compile_expression(row["expression"])
+        except TDCustomParameterError:
+            continue
+        old_links = normalize_links(row.get("links"))
+        new_links: dict[str, dict[str, object]] = {}
+        renames: dict[str, str] = {}
+        for ref in compiled.refs:
+            key = norm_name(ref)
+            if key in custom_keys:
+                continue
+            entry = by_display.get(key)
+            if entry is not None:
+                new_links[key] = _link(entry)
+                continue
+            if key in by_raw:
+                continue  # written as a source name; nothing to follow
+            old = old_links.get(key)
+            if old is None:
+                continue
+            targets: dict[str, dict[str, object]] = {}
+            for raw_name in old.get("raw_names") or []:
+                for candidate in by_raw.get(norm_name(raw_name)) or []:
+                    targets[norm_name(candidate["name"])] = candidate
+            if len(targets) == 1:
+                target_key, target = next(iter(targets.items()))
+                if target_key not in custom_keys:
+                    renames[key] = str(target["name"])
+                    new_links[target_key] = _link(target)
+                    changes.append(f"'{row['name']}': [{ref}] now follows the renamed parameter [{target['name']}]")
+                    continue
+            new_links[key] = old
+        if renames:
+            row["expression"] = rewrite_references(row["expression"], renames)
+        row["links"] = new_links
+    return rows, changes
 
 
 def definition_scope_text(definition: Mapping[str, object]) -> str:

@@ -2663,6 +2663,73 @@ class TDProjectEditorDialog(NewProjectWizardDialog):
             self.cb_force_rebuild.setVisible(visible)
 
 
+class TDCustomParameterEquationEdit(QtWidgets.QPlainTextEdit):
+    """Equation box: typing ``[`` offers the linked parameter names to pick from."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._names_model = QtCore.QStringListModel(self)
+        self._completer = QtWidgets.QCompleter(self._names_model, self)
+        self._completer.setWidget(self)
+        self._completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        self._completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        self._completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
+        self._completer.activated[str].connect(self.insert_reference)
+
+    def set_names(self, names: Sequence[object]) -> None:
+        self._names_model.setStringList([str(name) for name in names if str(name).strip()])
+
+    def open_reference_prefix(self) -> str | None:
+        """Text typed after an unclosed ``[`` before the cursor, or None when not inside one."""
+        cursor = self.textCursor()
+        before = cursor.block().text()[: cursor.positionInBlock()]
+        start = before.rfind("[")
+        if start < 0 or "]" in before[start:]:
+            return None
+        return before[start + 1:]
+
+    def insert_reference(self, name: str) -> None:
+        """Insert ``[name]``, completing a reference that is being typed."""
+        text = str(name or "").strip()
+        if not text:
+            return
+        cursor = self.textCursor()
+        prefix = self.open_reference_prefix()
+        if prefix is None:
+            cursor.insertText(f"[{text}]")
+        else:
+            cursor.movePosition(
+                QtGui.QTextCursor.MoveOperation.Left,
+                QtGui.QTextCursor.MoveMode.KeepAnchor,
+                len(prefix),
+            )
+            after = cursor.block().text()[cursor.positionInBlock() + len(prefix):]
+            cursor.insertText(text if after.startswith("]") else f"{text}]")
+        self.setTextCursor(cursor)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        popup = self._completer.popup()
+        if popup.isVisible() and event.key() in (
+            QtCore.Qt.Key.Key_Enter,
+            QtCore.Qt.Key.Key_Return,
+            QtCore.Qt.Key.Key_Tab,
+            QtCore.Qt.Key.Key_Backtab,
+            QtCore.Qt.Key.Key_Escape,
+        ):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+        prefix = self.open_reference_prefix()
+        if prefix is None:
+            popup.hide()
+            return
+        self._completer.setCompletionPrefix(prefix)
+        popup.setCurrentIndex(self._completer.completionModel().index(0, 0))
+        rect = self.cursorRect()
+        rect.setWidth(max(260, popup.sizeHintForColumn(0) + popup.verticalScrollBar().sizeHint().width() + 12))
+        self._completer.complete(rect)
+
+
 class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
     """Build constants and equations that are logged into the project cache like measured parameters."""
 
@@ -2700,6 +2767,8 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             "Add your own parameters. A constant is a fixed number for one serial or all serials (for example a throat "
             "area). An equation is computed for every sequence from other parameters, written as "
             "[Parameter Name] with + - * / ^ and parentheses, for example  [Thrust] / ([Chamber Pressure] * [A_throat]). "
+            "Serials and parameters are picked from the latest saved project settings, and an equation stays linked "
+            "to its parameters when they are renamed. "
             "The most specific row wins when a name is defined more than once (one serial beats all serials). "
             "Saved parameters are stored in the project cache and can be plotted and trended like any other parameter."
         )
@@ -2764,18 +2833,23 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         for value, label in self.KIND_CHOICES:
             self.cb_kind.addItem(label, value)
         self.cb_serial = QtWidgets.QComboBox()
-        self.cb_serial.setEditable(True)
-        self.cb_serial.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
-        self.cb_serial.setToolTip("All serials, or the one serial this row applies to.")
+        self.cb_serial.setToolTip(
+            "All serials, or the one serial this row applies to. The list is the project's saved serials, "
+            "including ones not in the cache yet."
+        )
         self.cb_run_type = QtWidgets.QComboBox()
         for value, label in self.RUN_TYPE_CHOICES:
             self.cb_run_type.addItem(label, value)
         self.chk_enabled = QtWidgets.QCheckBox("Enabled")
         self.ed_value = QtWidgets.QLineEdit()
         self.ed_value.setPlaceholderText("Number, e.g. 0.1234")
-        self.ed_expression = QtWidgets.QPlainTextEdit()
-        self.ed_expression.setPlaceholderText("[Thrust] / ([Chamber Pressure] * [A_throat])")
+        self.ed_expression = TDCustomParameterEquationEdit()
+        self.ed_expression.setPlaceholderText("Type [ to pick a parameter, e.g. [Thrust] / ([Chamber Pressure] * [A_throat])")
         self.ed_expression.setMaximumHeight(90)
+        self.lbl_links = QtWidgets.QLabel("")
+        self.lbl_links.setWordWrap(True)
+        self.lbl_links.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.lbl_links.setStyleSheet("font-size: 11px;")
         self.ed_notes = QtWidgets.QLineEdit()
         form.addRow("Name", self.ed_name)
         form.addRow("Units", self.ed_units)
@@ -2787,6 +2861,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         self.lbl_expression = QtWidgets.QLabel("Equation")
         form.addRow(self.lbl_value, self.ed_value)
         form.addRow(self.lbl_expression, self.ed_expression)
+        form.addRow("", self.lbl_links)
         form.addRow("Notes", self.ed_notes)
         right_layout.addWidget(self.form_box)
 
@@ -2794,7 +2869,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         insert_layout = QtWidgets.QVBoxLayout(self.insert_box)
         insert_layout.setContentsMargins(0, 0, 0, 0)
         insert_layout.setSpacing(4)
-        insert_layout.addWidget(QtWidgets.QLabel("Double-click a parameter to insert it into the equation:"))
+        insert_layout.addWidget(QtWidgets.QLabel("Double-click a parameter to link it into the equation (or type [ in the equation):"))
         self.ed_param_filter = QtWidgets.QLineEdit()
         self.ed_param_filter.setPlaceholderText("Filter parameters...")
         self.ed_param_filter.textChanged.connect(self._refresh_parameter_list)
@@ -2812,7 +2887,10 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         self.btn_check = QtWidgets.QPushButton("Check")
         self.btn_check.setToolTip("Validate every row and count the sequences it resolves for. Nothing is saved.")
         self.btn_save_only = QtWidgets.QPushButton("Save")
-        self.btn_save_only.setToolTip("Save the definitions. They are computed on the next Update Project.")
+        self.btn_save_only.setToolTip(
+            "Save the definitions. They are computed when this window closes, when Trend / Analyze opens, "
+            "or on the next Update Project."
+        )
         self.btn_save_apply = QtWidgets.QPushButton("Save + Apply Now")
         self.btn_save_apply.setToolTip(
             "Save and compute now from the existing project cache (the source files are not re-read)."
@@ -2830,6 +2908,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         self.btn_save_only.clicked.connect(lambda: self.save())
         self.btn_save_apply.clicked.connect(self._act_save_apply)
         self.ed_name.textEdited.connect(self._on_form_edited)
+        self.ed_name.editingFinished.connect(self._on_name_committed)
         self.ed_units.textEdited.connect(self._on_form_edited)
         self.ed_value.textEdited.connect(self._on_form_edited)
         self.ed_notes.textEdited.connect(self._on_form_edited)
@@ -2837,7 +2916,6 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         self.cb_kind.activated.connect(self._on_form_edited)
         self.cb_run_type.activated.connect(self._on_form_edited)
         self.cb_serial.activated.connect(self._on_form_edited)
-        self.cb_serial.editTextChanged.connect(self._on_form_edited)
         self.chk_enabled.clicked.connect(self._on_form_edited)
 
         self.reload()
@@ -2845,23 +2923,37 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
     # ---- data ---------------------------------------------------------
 
     def reload(self) -> None:
+        """Load the saved definitions (discarding unsaved edits) and the pick lists."""
+        self.refresh_links(keep_edits=False)
+
+    def refresh_links(self, *, keep_edits: bool = True) -> None:
+        """Re-read serials and parameters from the latest saved project state.
+
+        Unsaved rows are kept (unless ``keep_edits`` is False) and re-linked, so an
+        equation follows a parameter that was just renamed and saved.
+        """
+        keep = bool(keep_edits) and self.dirty
         loader = getattr(be, "td_custom_parameter_builder_context", None)
         context: dict[str, object] = {}
         if callable(loader):
             try:
-                context = dict(loader(self._project_dir, self._workbook_path) or {})
+                if keep:
+                    context = dict(loader(self._project_dir, self._workbook_path, definitions=self.definitions()) or {})
+                else:
+                    context = dict(loader(self._project_dir, self._workbook_path) or {})
             except Exception:
                 context = {}
         self._context = context
+        selected = self._current_index()
         self._rows = [dict(item) for item in (context.get("definitions") or []) if isinstance(item, Mapping)]
+        pending = {str(serial) for serial in (context.get("pending_serials") or [])}
         self._loading = True
         try:
-            current_serial = self.cb_serial.currentText()
             self.cb_serial.clear()
-            self.cb_serial.addItem(self.ALL_SERIALS_LABEL)
+            self.cb_serial.addItem(self.ALL_SERIALS_LABEL, "")
             for serial in context.get("serials") or []:
-                self.cb_serial.addItem(str(serial))
-            self.cb_serial.setEditText(current_serial or self.ALL_SERIALS_LABEL)
+                label = f"{serial}  (not in cache yet)" if str(serial) in pending else str(serial)
+                self.cb_serial.addItem(label, str(serial))
         finally:
             self._loading = False
         functions = context.get("functions") if isinstance(context.get("functions"), Mapping) else {}
@@ -2870,14 +2962,35 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             if functions
             else ""
         )
+        notes: list[str] = []
+        relinked = [str(item) for item in (context.get("relinked") or []) if str(item).strip()]
+        if relinked:
+            notes.append("Equations updated to follow renamed parameters:")
+            notes.extend(f"  - {item}" for item in relinked)
         if not bool(context.get("cache_ready")):
-            self.txt_result.setPlainText(
-                "The project cache has not been built yet, so serials and parameter names are not listed. "
-                "Run Update Project first, or type the names by hand."
+            notes.append(
+                "The project cache has not been built yet. Serials and parameters are listed from the saved project "
+                "settings; values are computed on the next Update Project."
             )
-        self._set_dirty(False)
-        self._refresh_table(select_row=0 if self._rows else -1)
+        if notes or not keep:
+            self.txt_result.setPlainText("\n".join(notes))
+        if not keep:
+            self._set_dirty(False)
+        self._refresh_table(select_row=selected if keep and selected >= 0 else (0 if self._rows else -1))
         self._refresh_parameter_list()
+
+    @staticmethod
+    def _norm_ref(value: object) -> str:
+        return "".join(ch.lower() for ch in str(value or "").strip() if ch.isalnum())
+
+    def _set_serial_choice(self, serial: object) -> None:
+        text = str(serial or "").strip()
+        index = self.cb_serial.findData(text)
+        if index < 0:
+            # A saved serial that is no longer part of the project stays visible instead of silently changing.
+            self.cb_serial.addItem(f"{text}  (not in project)", text)
+            index = self.cb_serial.count() - 1
+        self.cb_serial.setCurrentIndex(index)
 
     def definitions(self) -> list[dict[str, object]]:
         return [dict(row) for row in self._rows]
@@ -2929,8 +3042,8 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             self._loading = False
         self._load_form()
 
-    def _refresh_parameter_list(self) -> None:
-        needle = str(self.ed_param_filter.text() or "").strip().casefold()
+    def _linkable_entries(self) -> list[tuple[str, str]]:
+        """(name, detail) of everything the selected row's equation can link to."""
         current = self._current_index()
         own_name = str(self._rows[current].get("name") or "").casefold() if current >= 0 else ""
         entries: list[tuple[str, str]] = []
@@ -2946,7 +3059,16 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             name = str(item.get("name") or "").strip()
             if name and name.casefold() not in seen:
                 seen.add(name.casefold())
-                entries.append((name, str(item.get("units") or "").strip()))
+                details = [str(item.get("units") or "").strip()]
+                if not bool(item.get("in_cache", True)):
+                    details.append("saved, not in cache yet")
+                entries.append((name, ", ".join(part for part in details if part)))
+        return entries
+
+    def _refresh_parameter_list(self) -> None:
+        needle = str(self.ed_param_filter.text() or "").strip().casefold()
+        entries = self._linkable_entries()
+        self.ed_expression.set_names([name for name, _detail in entries])
         self.list_params.clear()
         for name, detail in entries:
             if needle and needle not in name.casefold():
@@ -2954,6 +3076,35 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             item = QtWidgets.QListWidgetItem(f"{name}  ({detail})" if detail else name)
             item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
             self.list_params.addItem(item)
+        self._refresh_link_status()
+
+    def _refresh_link_status(self) -> None:
+        index = self._current_index()
+        row = self._rows[index] if index >= 0 else {}
+        if str(row.get("kind") or "") != "equation":
+            self.lbl_links.setText("")
+            return
+        custom = {self._norm_ref(name) for name, detail in self._linkable_entries() if detail == "custom"}
+        source: set[str] = set()
+        for item in self._context.get("parameters") or []:
+            if isinstance(item, Mapping):
+                source.add(self._norm_ref(item.get("name")))
+                source.update(self._norm_ref(raw) for raw in (item.get("raw_names") or []))
+        linked: list[str] = []
+        missing: list[str] = []
+        seen: set[str] = set()
+        for name in re.findall(r"\[([^\[\]]+)\]", str(row.get("expression") or "")):
+            key = self._norm_ref(name)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            (linked if key in custom or key in source else missing).append(name.strip())
+        parts: list[str] = []
+        if linked:
+            parts.append('<span style="color:#15803d;">Linked: ' + html.escape(", ".join(linked)) + "</span>")
+        if missing and (source or custom):
+            parts.append('<span style="color:#b91c1c;">Not found: ' + html.escape(", ".join(missing)) + "</span>")
+        self.lbl_links.setText(" &nbsp; ".join(parts))
 
     # ---- form ---------------------------------------------------------
 
@@ -2970,7 +3121,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             self.ed_name.setText(str(row.get("name") or ""))
             self.ed_units.setText(str(row.get("units") or ""))
             self.cb_kind.setCurrentIndex(max(0, self.cb_kind.findData(kind)))
-            self.cb_serial.setEditText(str(row.get("serial") or "") or self.ALL_SERIALS_LABEL)
+            self._set_serial_choice(row.get("serial"))
             self.cb_run_type.setCurrentIndex(max(0, self.cb_run_type.findData(str(row.get("run_type") or "all"))))
             self.chk_enabled.setChecked(bool(row.get("enabled", True)))
             value = row.get("value")
@@ -2980,7 +3131,38 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             self.ed_notes.setText(str(row.get("notes") or ""))
         finally:
             self._loading = False
+        self._name_before_edit = str(row.get("name") or "")
         self._sync_kind_widgets(kind if has_row else "constant")
+        self._refresh_link_status()
+
+    def _on_name_committed(self) -> None:
+        """Renaming a custom parameter keeps the equations that use it linked."""
+        index = self._current_index()
+        if self._loading or index < 0:
+            return
+        old_name = str(getattr(self, "_name_before_edit", "") or "")
+        new_name = str(self._rows[index].get("name") or "")
+        self._name_before_edit = new_name
+        old_key, new_key = self._norm_ref(old_name), self._norm_ref(new_name)
+        if not old_key or not new_key or old_key == new_key:
+            return
+        if any(self._norm_ref(row.get("name")) == old_key for row in self._rows):
+            return  # other rows (e.g. another serial) still define the old name
+        rewrite = getattr(be, "td_custom_parameter_rewrite_references", None)
+        if not callable(rewrite):
+            return
+        changed = False
+        for row in self._rows:
+            expression = str(row.get("expression") or "")
+            if str(row.get("kind") or "") != "equation" or not expression:
+                continue
+            updated = str(rewrite(expression, {old_name: new_name}))
+            if updated != expression:
+                row["expression"] = updated
+                changed = True
+        if changed:
+            self._set_dirty(True)
+            self._refresh_table()
 
     def _sync_kind_widgets(self, kind: str) -> None:
         is_equation = kind == "equation"
@@ -3003,9 +3185,7 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
         if index < 0:
             return
         row = self._rows[index]
-        serial_text = str(self.cb_serial.currentText() or "").strip()
-        if serial_text.casefold() == self.ALL_SERIALS_LABEL.casefold():
-            serial_text = ""
+        serial_text = str(self.cb_serial.currentData() or "").strip()
         value_text = str(self.ed_value.text() or "").strip().replace(",", "")
         try:
             value: float | None = float(value_text) if value_text else None
@@ -3030,12 +3210,13 @@ class TDCustomParameterBuilderWidget(QtWidgets.QWidget):
             item = self.tbl.item(index, col)
             if item is not None:
                 item.setText(text)
+        self._refresh_link_status()
 
     def _insert_parameter_item(self, item: QtWidgets.QListWidgetItem) -> None:
         name = str(item.data(QtCore.Qt.ItemDataRole.UserRole) or "").strip()
         if not name or self._current_index() < 0:
             return
-        self.ed_expression.insertPlainText(f"[{name}]")
+        self.ed_expression.insert_reference(name)
         self.ed_expression.setFocus()
 
     # ---- row actions --------------------------------------------------
@@ -4329,6 +4510,12 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
             self._phase1_saved = True
             self._phase2_rows = [dict(row) for row in (result.get("phase2_rows") or []) if isinstance(row, Mapping)]
             self._refresh_display_completer()
+            if getattr(self, "custom_builder", None) is not None:
+                try:
+                    # Custom equations follow the names that were just saved.
+                    self.custom_builder.refresh_links()
+                except Exception:
+                    pass
             self._progress_popup.finish("Displayed parameters saved", success=True)
             if self._phase2_rows:
                 self._set_phase(self.PHASE_UNITS)
@@ -4389,7 +4576,7 @@ class TDParameterNormalizationDialog(QtWidgets.QDialog):
                     self,
                     "Close Project Parameters",
                     "Save the custom parameter changes before closing?\n\n"
-                    "Saved custom parameters are computed on the next Update Project.",
+                    "Saved custom parameters are computed when this window closes.",
                     QtWidgets.QMessageBox.StandardButton.Save
                     | QtWidgets.QMessageBox.StandardButton.Discard
                     | QtWidgets.QMessageBox.StandardButton.Cancel,
@@ -35092,6 +35279,59 @@ class MainWindow(QtWidgets.QMainWindow):
             title = "View Graphs" if str(mode or "").strip().lower() == "graphs" else "View Reports"
             QtWidgets.QMessageBox.warning(self, title, str(exc))
 
+    def _apply_pending_td_custom_parameters(self, project_dir: Path, workbook: Path) -> bool:
+        """Compute saved-but-unapplied custom parameters so every plotter lists them.
+
+        Returns True when an apply ran successfully. Reuses the existing project
+        cache, so the source files are not re-read.
+        """
+        pending = getattr(be, "td_custom_parameters_pending", None)
+        applier = getattr(be, "td_apply_custom_parameters", None)
+        if not callable(pending) or not callable(applier):
+            return False
+        try:
+            if not bool(pending(project_dir)):
+                return False
+        except Exception:
+            return False
+        popup = RepoScanDialog(self)
+        popup.begin("Applying custom parameters", heading="Custom Parameters")
+        outcome: dict[str, object] = {}
+        loop = QtCore.QEventLoop()
+        worker = ProjectTaskWorker(lambda report: applier(project_dir, workbook, progress_cb=report), parent=self)
+        worker.progress.connect(lambda text: popup.append_detail_line(str(text or "").strip()))
+        worker.completed.connect(lambda payload: (outcome.update(payload=payload), loop.quit()))
+        worker.failed.connect(lambda message: (outcome.update(error=str(message or "")), loop.quit()))
+        worker.start()
+        if not outcome:
+            loop.exec()
+        if "error" in outcome:
+            popup.finish("Custom parameters were not applied", success=False)
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Custom Parameters",
+                str(outcome.get("error") or "Unable to apply custom parameters.")
+                + "\n\n" + "They stay saved and are retried on the next Update Project.",
+            )
+            return False
+        popup.finish("Custom parameters applied", success=True)
+        result = outcome.get("payload")
+        summary = result.get("custom_parameters") if isinstance(result, Mapping) else None
+        empty = [
+            str(item.get("name") or "")
+            for item in ((summary or {}).get("results") or [] if isinstance(summary, Mapping) else [])
+            if isinstance(item, Mapping) and int(item.get("sequences") or 0) <= 0
+        ]
+        if empty:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Custom Parameters",
+                "These custom parameters could not be computed for any sequence, so they will not be listed in "
+                "the plotters:" + "\n\n" + ", ".join(empty) + "\n\n"
+                + "Open Parameters > Custom Parameters and press Check to see why.",
+            )
+        return True
+
     def _append_td_trend_open_log(self, message: object) -> None:
         logger = getattr(self, "_append_log", None)
         if callable(logger):
@@ -35178,6 +35418,11 @@ class MainWindow(QtWidgets.QMainWindow):
             ):
                 return
             raise
+        try:
+            # Custom parameters saved without "Apply Now" are computed here, so the plotter always lists them.
+            MainWindow._apply_pending_td_custom_parameters(self, project_dir, workbook)
+        except Exception as exc:
+            MainWindow._append_td_trend_open_log(self, f"Custom parameters were not applied before opening: {exc}")
         decision = be.inspect_test_data_trend_open_status(project_dir, workbook)
         if not bool(decision.get("snapshot_exists")):
             try:
@@ -35516,6 +35761,10 @@ class MainWindow(QtWidgets.QMainWindow):
             result = dlg.exec()
             if getattr(dlg, "saved", False):
                 self._show_toast("Project parameters saved")
+            if not (result == QtWidgets.QDialog.DialogCode.Accepted and getattr(dlg, "update_requested", False)):
+                # Saved custom parameters that were not applied in the dialog are applied now.
+                if self._apply_pending_td_custom_parameters(project_dir, workbook):
+                    self._show_toast("Custom parameters applied")
             if result == QtWidgets.QDialog.DialogCode.Accepted:
                 if getattr(dlg, "update_requested", False):
                     current_record = self._selected_project_record() or record

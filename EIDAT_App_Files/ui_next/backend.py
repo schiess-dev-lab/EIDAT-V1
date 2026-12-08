@@ -20510,61 +20510,187 @@ def _td_custom_parameters_clear_from_raw_cache(raw_conn: sqlite3.Connection) -> 
     return len(tracked)
 
 
+class _TDCustomParameterNameResolver:
+    """``resolver(raw_name, program_title, serial) -> displayed parameter name``.
+
+    Built from the saved Source Parameters mappings, so it reflects the latest
+    saved names whether or not the project cache has been rebuilt since.
+    """
+
+    def __init__(self, project_dir: Path, impl_db: Path | None, workbook_path: Path | None):
+        self.repo_rows: list[dict[str, object]] = []
+        self._normalization: dict[str, object] | None = None
+        try:
+            self.repo_rows = [
+                dict(row)
+                for row in load_td_repo_parameter_mappings(project_dir, workbook_path=workbook_path, db_path=impl_db)
+                if isinstance(row, Mapping)
+            ]
+            normalization = _td_build_repo_parameter_normalization(self.repo_rows)
+            self._normalization, _unused = _td_project_parameter_group_overrides(project_dir, normalization)
+        except Exception:
+            self._normalization = None
+        self._asset_by_serial: dict[str, tuple[str, str]] = {}
+        if impl_db is not None and Path(impl_db).exists():
+            try:
+                with closing(sqlite3.connect(str(impl_db))) as conn:
+                    for serial, asset_type, asset_specific_type in conn.execute(
+                        "SELECT serial, COALESCE(asset_type, ''), COALESCE(asset_specific_type, '') FROM td_source_metadata"
+                    ).fetchall():
+                        self._asset_by_serial[str(serial or "").strip()] = (
+                            str(asset_type or "").strip(),
+                            str(asset_specific_type or "").strip(),
+                        )
+            except Exception:
+                self._asset_by_serial = {}
+        self._cache: dict[tuple[str, str, str, str], str] = {}
+
+    def for_scope(self, raw_name: object, program_title: object, asset_type: object, asset_specific_type: object) -> str:
+        raw_text = str(raw_name or "").strip()
+        if self._normalization is None or not raw_text:
+            return raw_text
+        key = (
+            raw_text,
+            str(program_title or "").strip(),
+            str(asset_type or "").strip(),
+            str(asset_specific_type or "").strip(),
+        )
+        if key not in self._cache:
+            try:
+                canonical_id = _td_effective_parameter_canonical(self._normalization, raw_text, key[1], key[2], key[3])
+                self._cache[key] = (
+                    _td_parameter_display_name_for_group(self._normalization, canonical_id, fallback=raw_text) or raw_text
+                )
+            except Exception:
+                self._cache[key] = raw_text
+        return self._cache[key]
+
+    def __call__(self, raw_name: str, program_title: str, serial: str) -> str:
+        asset_type, asset_specific_type = self._asset_by_serial.get(str(serial or "").strip(), ("", ""))
+        return self.for_scope(raw_name, program_title, asset_type, asset_specific_type)
+
+
 def _td_custom_parameters_display_resolver(
     project_dir: Path,
     impl_db: Path | None,
     workbook_path: Path | None,
 ) -> Callable[[str, str, str], str]:
     """Return ``f(raw_name, program_title, serial) -> displayed parameter name``."""
-    normalization: dict[str, object] | None = None
-    try:
-        repo_rows = load_td_repo_parameter_mappings(
-            project_dir,
-            workbook_path=workbook_path,
-            db_path=impl_db,
+    return _TDCustomParameterNameResolver(project_dir, impl_db, workbook_path)
+
+
+def _td_custom_parameters_source_inventory(
+    raw_conn: sqlite3.Connection | None,
+    display_name: Callable[[str, str, str], str],
+    *,
+    custom_names: Iterable[object] = (),
+) -> tuple[list[dict[str, object]], set[str]]:
+    """Measured parameters a custom equation can link to, plus the serials in the cache.
+
+    Combines what is in the project cache with the saved Source Parameters
+    mappings, so a parameter that was renamed or added and saved, but not yet
+    applied with Update Project, is still listed (``in_cache`` False).
+    """
+    parameters: dict[str, dict[str, object]] = {}
+    serials: set[str] = set()
+    skip_keys = {_td_param_norm_name(value) for value in custom_names if _td_param_norm_name(value)}
+    if raw_conn is not None:
+        tracked_names = {
+            (run_name, y_name) for run_name, y_name, _x, _obs, _epoch in _td_custom_parameters_tracked_keys(raw_conn)
+        }
+        units_by_name: dict[str, str] = {}
+        for run_name, parameter_name, units in raw_conn.execute(
+            "SELECT run_name, parameter_name, COALESCE(units, '') FROM td_raw_curve_catalog"
+        ).fetchall():
+            if (str(run_name or ""), str(parameter_name or "")) in tracked_names:
+                continue
+            if str(units or "").strip():
+                units_by_name.setdefault(str(parameter_name or "").strip(), str(units or "").strip())
+        for run_name, y_name, program_title, serial in raw_conn.execute(
+            "SELECT DISTINCT run_name, y_name, COALESCE(program_title, ''), serial FROM td_curves_raw"
+        ).fetchall():
+            serial_text = str(serial or "").strip()
+            raw_text = str(y_name or "").strip()
+            if serial_text:
+                serials.add(serial_text)
+            if not raw_text or (str(run_name or ""), raw_text) in tracked_names:
+                continue
+            shown = display_name(raw_text, str(program_title or ""), serial_text) or raw_text
+            entry = parameters.setdefault(
+                _td_param_norm_name(shown),
+                {"name": shown, "units": "", "raw_names": set(), "in_cache": True},
+            )
+            entry["in_cache"] = True
+            cast(set[str], entry["raw_names"]).add(raw_text)
+            if not entry["units"] and units_by_name.get(raw_text):
+                entry["units"] = units_by_name[raw_text]
+    for_scope = getattr(display_name, "for_scope", None)
+    for row in getattr(display_name, "repo_rows", None) or []:
+        if not isinstance(row, Mapping) or not _td_bool(row.get("enabled"), True):
+            continue
+        raw_text = str(row.get("ingested_parameter") or "").strip()
+        # A custom parameter that was applied earlier can show up in the saved mappings; it is not a source.
+        if not raw_text or _td_param_norm_name(raw_text) in skip_keys:
+            continue
+        if callable(for_scope):
+            shown = for_scope(raw_text, row.get("program_title"), row.get("asset_type"), row.get("asset_specific_type"))
+        else:
+            shown = _td_program_parameter_effective_display(row)
+        shown = str(shown or raw_text).strip()
+        if not _td_param_norm_name(shown) or _td_param_norm_name(shown) in skip_keys:
+            continue
+        entry = parameters.setdefault(
+            _td_param_norm_name(shown),
+            {"name": shown, "units": "", "raw_names": set(), "in_cache": False},
         )
-        normalization = _td_build_repo_parameter_normalization(repo_rows)
-        normalization, _unused = _td_project_parameter_group_overrides(project_dir, normalization)
-    except Exception:
-        normalization = None
-    asset_by_serial: dict[str, tuple[str, str]] = {}
+        cast(set[str], entry["raw_names"]).add(raw_text)
+        if not entry["units"] and str(row.get("preferred_units") or "").strip():
+            entry["units"] = str(row.get("preferred_units") or "").strip()
+    listed = [
+        {
+            "name": str(entry["name"]),
+            "units": str(entry["units"]),
+            "raw_names": sorted(cast(set[str], entry["raw_names"]), key=str.casefold),
+            "in_cache": bool(entry["in_cache"]),
+        }
+        for entry in sorted(parameters.values(), key=lambda item: str(item["name"]).casefold())
+    ]
+    return listed, serials
+
+
+def _td_custom_parameters_saved_serials(
+    project_dir: Path,
+    impl_db: Path | None,
+    workbook_path: Path | None,
+) -> set[str]:
+    """Serials of the project as last saved, whether or not the cache has them yet."""
+    serials: set[str] = set()
     if impl_db is not None and Path(impl_db).exists():
         try:
             with closing(sqlite3.connect(str(impl_db))) as conn:
-                for serial, asset_type, asset_specific_type in conn.execute(
-                    "SELECT serial, COALESCE(asset_type, ''), COALESCE(asset_specific_type, '') FROM td_source_metadata"
-                ).fetchall():
-                    asset_by_serial[str(serial or "").strip()] = (
-                        str(asset_type or "").strip(),
-                        str(asset_specific_type or "").strip(),
-                    )
+                serials.update(
+                    str(row[0] or "").strip() for row in conn.execute("SELECT serial FROM td_sources").fetchall()
+                )
         except Exception:
-            asset_by_serial = {}
-    cache: dict[tuple[str, str, str, str], str] = {}
-
-    def _display(raw_name: str, program_title: str, serial: str) -> str:
-        raw_text = str(raw_name or "").strip()
-        if normalization is None or not raw_text:
-            return raw_text
-        asset_type, asset_specific_type = asset_by_serial.get(str(serial or "").strip(), ("", ""))
-        key = (raw_text, str(program_title or "").strip(), asset_type, asset_specific_type)
-        if key not in cache:
-            try:
-                canonical_id = _td_effective_parameter_canonical(
-                    normalization,
-                    raw_text,
-                    key[1],
-                    asset_type,
-                    asset_specific_type,
-                )
-                cache[key] = (
-                    _td_parameter_display_name_for_group(normalization, canonical_id, fallback=raw_text) or raw_text
-                )
-            except Exception:
-                cache[key] = raw_text
-        return cache[key]
-
-    return _display
+            pass
+    selected: set[str] = set()
+    try:
+        wanted = {value.casefold() for value in _project_selected_metadata_rels(project_dir)}
+        repo = _td_project_global_repo(project_dir, workbook_path=workbook_path) if wanted else None
+        if repo is not None:
+            for doc in read_eidat_index_documents(repo):
+                if isinstance(doc, Mapping) and str(doc.get("metadata_rel") or "").strip().casefold() in wanted:
+                    selected.add(str(doc.get("serial_number") or "").strip())
+    except Exception:
+        selected = set()
+    if not selected and workbook_path is not None and Path(workbook_path).expanduser().exists():
+        try:
+            selected = {str(item.get("serial") or "").strip() for item in td_read_sources_metadata(Path(workbook_path))}
+        except Exception:
+            selected = set()
+    serials.update(selected)
+    serials.discard("")
+    return serials
 
 
 def _td_custom_parameters_load_observations(
@@ -20874,12 +21000,31 @@ def _td_custom_parameters_apply_to_raw_cache(
     with closing(sqlite3.connect(str(raw_path))) as raw_conn:
         _ensure_test_data_raw_cache_tables(raw_conn)
         _td_custom_parameters_ensure_track_table(raw_conn)
+        display_name: Callable[[str, str, str], str] | None = None
+        if plan.rows:
+            display_name = _td_custom_parameters_display_resolver(proj_dir, impl_db, workbook_path)
+            if plan.compiled:
+                # Equations stay linked to the measured parameters even after those were renamed.
+                source_parameters, _serials = _td_custom_parameters_source_inventory(
+                    raw_conn,
+                    display_name,
+                    custom_names=[row.get("name") for row in rows],
+                )
+                relinked_rows, relinked = tcp.relink_definitions(rows, source_parameters)
+                if relinked:
+                    rows = relinked_rows
+                    signature = tcp.definitions_signature(rows)
+                    plan = tcp.DefinitionPlan(rows)
+                    summary.update(
+                        {"definitions": len(plan.rows), "problems": list(plan.problems), "signature": signature, "relinked": relinked}
+                    )
+                    if not dry_run and definitions is None:
+                        tcp.save_definitions(proj_dir, rows)
         if not dry_run:
             summary["curves_removed"] = _td_custom_parameters_clear_from_raw_cache(raw_conn)
-        if plan.rows:
+        if plan.rows and display_name is not None:
             if not dry_run:
                 _td_emit_progress(progress_cb, f"Computing {len(plan.rows)} custom parameter definition(s)")
-            display_name = _td_custom_parameters_display_resolver(proj_dir, impl_db, workbook_path)
             observations = _td_custom_parameters_load_observations(raw_conn, display_name)
             tables_ready: set[str] = set()
             catalog_done: set[tuple[str, str]] = set()
@@ -21037,93 +21182,115 @@ def _td_custom_parameters_need_calc_refresh(project_dir: Path, *, mode: object) 
     return signature != applied
 
 
+def td_custom_parameters_pending(project_dir: Path) -> bool:
+    """True when saved custom parameters are not yet in the project cache.
+
+    That is the case after a plain Save in the builder: the Trend / Analyze
+    plotter reads the cache, so the parameters stay invisible until applied.
+    """
+    try:
+        return _td_custom_parameters_need_calc_refresh(Path(project_dir).expanduser(), mode="")
+    except Exception:
+        return False
+
+
 def td_custom_parameter_builder_context(
     project_dir: Path,
     workbook_path: Path | None = None,
+    *,
+    definitions: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Everything the Custom Parameters tab needs: definitions, serials, input names."""
+    """Everything the Custom Parameters tab needs: definitions, serials, input names.
+
+    Serials and measured parameters come from the latest saved project state (the
+    saved Source Parameters names and the project's saved serial selection) as
+    well as the cache, so they can be picked before Update Project has run.
+    Saved definitions are re-linked: an equation that referenced a measured
+    parameter which has since been renamed is updated to the new name. Pass
+    ``definitions`` to re-link unsaved rows instead of the saved file.
+    """
     from . import td_custom_parameters as tcp  # local import
 
     proj_dir = Path(project_dir).expanduser()
     impl_db = proj_dir / EIDAT_PROJECT_IMPLEMENTATION_DB
+    impl_path = impl_db if impl_db.exists() else None
     raw_path = td_raw_cache_db_path_for(proj_dir)
-    definitions = tcp.load_definitions(proj_dir)
-    serials: set[str] = set()
-    parameters: dict[str, dict[str, object]] = {}
-    cache_ready = False
+    saved_rows = tcp.load_definitions(proj_dir)
+    rows = saved_rows if definitions is None else [tcp.normalize_definition(item) for item in definitions]
+    custom_names = [row.get("name") for row in saved_rows] + [row.get("name") for row in rows]
+    display_name = _td_custom_parameters_display_resolver(proj_dir, impl_path, workbook_path)
+    parameters: list[dict[str, object]] = []
+    cache_serials: set[str] = set()
+    cache_read = False
     if raw_path.exists():
         try:
             with closing(sqlite3.connect(str(raw_path))) as raw_conn:
                 _ensure_test_data_raw_cache_tables(raw_conn)
                 _td_custom_parameters_ensure_track_table(raw_conn)
-                tracked_names = {
-                    (run_name, y_name) for run_name, y_name, _x, _obs, _epoch in _td_custom_parameters_tracked_keys(raw_conn)
-                }
-                units_by_name: dict[str, str] = {}
-                for run_name, parameter_name, units in raw_conn.execute(
-                    "SELECT run_name, parameter_name, COALESCE(units, '') FROM td_raw_curve_catalog"
-                ).fetchall():
-                    if (str(run_name or ""), str(parameter_name or "")) in tracked_names:
-                        continue
-                    if str(units or "").strip():
-                        units_by_name.setdefault(str(parameter_name or "").strip(), str(units or "").strip())
-                display_name = _td_custom_parameters_display_resolver(
-                    proj_dir,
-                    impl_db if impl_db.exists() else None,
-                    workbook_path,
+                custom_names.extend(y_name for _run, y_name, _x, _obs, _epoch in _td_custom_parameters_tracked_keys(raw_conn))
+                parameters, cache_serials = _td_custom_parameters_source_inventory(
+                    raw_conn,
+                    display_name,
+                    custom_names=custom_names,
                 )
-                for run_name, y_name, program_title, serial in raw_conn.execute(
-                    "SELECT DISTINCT run_name, y_name, COALESCE(program_title, ''), serial FROM td_curves_raw"
-                ).fetchall():
-                    serial_text = str(serial or "").strip()
-                    raw_text = str(y_name or "").strip()
-                    if serial_text:
-                        serials.add(serial_text)
-                    if not raw_text or (str(run_name or ""), raw_text) in tracked_names:
-                        continue
-                    shown = display_name(raw_text, str(program_title or ""), serial_text) or raw_text
-                    entry = parameters.setdefault(
-                        _td_param_norm_name(shown),
-                        {"name": shown, "units": "", "raw_names": set()},
-                    )
-                    cast(set[str], entry["raw_names"]).add(raw_text)
-                    if not entry["units"] and units_by_name.get(raw_text):
-                        entry["units"] = units_by_name[raw_text]
-                cache_ready = bool(serials)
+                cache_read = True
         except Exception:
-            cache_ready = False
+            cache_read = False
+    if not cache_read:
+        cache_serials = set()
+        try:
+            parameters, _unused = _td_custom_parameters_source_inventory(None, display_name, custom_names=custom_names)
+        except Exception:
+            parameters = []
+    serials = set(cache_serials) | _td_custom_parameters_saved_serials(proj_dir, impl_path, workbook_path)
+    rows, relinked = tcp.relink_definitions(rows, parameters)
+    if relinked and definitions is None:
+        try:
+            tcp.save_definitions(proj_dir, rows)
+        except Exception:
+            pass
     return {
         "path": str(tcp.custom_parameters_path(proj_dir)),
-        "definitions": definitions,
+        "definitions": rows,
+        "relinked": relinked,
         "serials": sorted(serials, key=str.casefold),
-        "parameters": [
-            {
-                "name": str(entry["name"]),
-                "units": str(entry["units"]),
-                "raw_names": sorted(cast(set[str], entry["raw_names"]), key=str.casefold),
-            }
-            for entry in sorted(parameters.values(), key=lambda item: str(item["name"]).casefold())
-        ],
+        "pending_serials": sorted(serials - cache_serials, key=str.casefold) if cache_serials else [],
+        "parameters": parameters,
         "functions": dict(tcp.TD_CUSTOM_PARAMETER_FUNCTIONS),
-        "cache_ready": cache_ready,
+        "cache_ready": bool(cache_serials),
     }
+
+
+def td_custom_parameter_rewrite_references(expression: object, renames: Mapping[str, object] | None) -> str:
+    """Point ``[references]`` in an equation at new names (``old name -> new name``)."""
+    from . import td_custom_parameters as tcp  # local import
+
+    return tcp.rewrite_references(expression, renames)
 
 
 def _td_custom_parameters_validation_errors(
     project_dir: Path,
     workbook_path: Path | None,
     definitions: Sequence[Mapping[str, object]] | None,
+    *,
+    context: Mapping[str, object] | None = None,
 ) -> list[str]:
     from . import td_custom_parameters as tcp  # local import
 
-    context = td_custom_parameter_builder_context(project_dir, workbook_path)
+    if context is None:
+        context = td_custom_parameter_builder_context(project_dir, workbook_path, definitions=definitions)
     source_names: list[str] | None = None
-    if bool(context.get("cache_ready")):
+    listed = cast(list[dict[str, object]], context.get("parameters") or [])
+    if listed:
         source_names = []
-        for item in cast(list[dict[str, object]], context.get("parameters") or []):
+        for item in listed:
             source_names.append(str(item.get("name") or ""))
             source_names.extend(str(value) for value in cast(list[str], item.get("raw_names") or []))
-    return tcp.validate_definitions(definitions, source_parameter_names=source_names)
+    # Validate the re-linked rows, so a reference that only needed to follow a rename is not reported.
+    return tcp.validate_definitions(
+        cast(list[dict[str, object]], context.get("definitions") or []),
+        source_parameter_names=source_names,
+    )
 
 
 def td_check_custom_parameters(
@@ -21158,10 +21325,12 @@ def save_td_custom_parameters(
     """Validate and store the definitions. They take effect on the next apply / Update Project."""
     from . import td_custom_parameters as tcp  # local import
 
-    errors = _td_custom_parameters_validation_errors(project_dir, workbook_path, definitions)
+    context = td_custom_parameter_builder_context(project_dir, workbook_path, definitions=definitions or [])
+    errors = _td_custom_parameters_validation_errors(project_dir, workbook_path, definitions, context=context)
     if errors:
         raise RuntimeError("Custom parameters were not saved:\n- " + "\n- ".join(errors))
-    return tcp.save_definitions(project_dir, definitions)
+    # Saved with their links, so the equations follow later renames of the measured parameters.
+    return tcp.save_definitions(project_dir, cast(list[dict[str, object]], context.get("definitions") or []))
 
 
 def td_apply_custom_parameters(
