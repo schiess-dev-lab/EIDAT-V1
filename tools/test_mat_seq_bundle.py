@@ -1,10 +1,12 @@
 import json
+import os
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def _repo_root() -> Path:
@@ -261,7 +263,8 @@ class TestMatSeqBundle(unittest.TestCase):
             scan_summary = scan_global_repo(paths)
             self.assertEqual(len(scan_summary.candidates), 3)
 
-            results = process_candidates(paths)
+            with mock.patch.dict(os.environ, {"EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX": "1"}):
+                results = process_candidates(paths)
             self.assertEqual(sum(1 for item in results if item.ok), 3)
 
             members = list_mat_bundle_members(seq1, repo_root=repo)
@@ -449,7 +452,8 @@ class TestMatSeqBundle(unittest.TestCase):
 
             paths = support_paths(repo)
             scan_global_repo(paths)
-            results = process_candidates(paths)
+            with mock.patch.dict(os.environ, {"EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX": "1"}):
+                results = process_candidates(paths)
             self.assertEqual(sum(1 for item in results if item.ok), 1)
 
             bundle = detect_mat_bundle_member(seq3, repo_root=repo)

@@ -2969,7 +2969,7 @@ def process_candidates(
                                         pass
                                     try:
                                         env = _load_test_data_env()
-                                        want_xlsx = _truthy(env.get("EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX", "1"))
+                                        want_xlsx = _truthy(env.get("EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX", "0"))
                                     except Exception:
                                         want_xlsx = False
                                     if want_xlsx:
@@ -3344,7 +3344,7 @@ def process_candidates(
             ) = _get_excel_sqlite_helpers()
             try:
                 env = _load_test_data_env()
-                mirror_xlsx = bool(_truthy(env.get("EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX", "1")))
+                mirror_xlsx = bool(_truthy(env.get("EIDAT_TEST_DATA_SQLITE_MIRROR_XLSX", "0")))
             except Exception:
                 mirror_xlsx = False
             aggregate_payload = rebuild_td_serial_aggregates(

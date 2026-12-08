@@ -9459,7 +9459,13 @@ class TestTDSupportWorkbook(unittest.TestCase):
                 param_defs=[{"name": "thrust", "units": "lbf"}],
             )
 
+            # Default: Update Project writes no debug Excel mirror of the cache.
             result = be.update_test_data_trending_project_workbook(root, wb_path, overwrite=True)
+            self.assertEqual(str(result.get("implementation_excel") or ""), "")
+            self.assertFalse((root / "implementation_trending.xlsx").exists())
+
+            with mock.patch.dict(os.environ, {"EIDAT_TD_PROJECT_UPDATE_DEBUG_EXCEL": "1"}):
+                result = be.update_test_data_trending_project_workbook(root, wb_path, overwrite=True)
 
             self.assertTrue(bool(result.get("cache_validation_ok")))
             self.assertEqual(str(result.get("cache_validation_error") or ""), "")
@@ -11130,7 +11136,7 @@ class TestTDSupportWorkbook(unittest.TestCase):
 
             result = be.update_test_data_trending_project_workbook(root, wb_path, overwrite=True)
             impl_db = root / "implementation_trending.sqlite3"
-            self.assertTrue(Path(str(result.get("implementation_excel") or "")).exists())
+            self.assertTrue(impl_db.exists())
             self.assertTrue(Path(str(result.get("run_condition_debug_path") or "")).exists())
             self.assertIsInstance(result.get("run_condition_debug"), dict)
             support_cfg = be._read_td_support_workbook(wb_path, project_dir=root)

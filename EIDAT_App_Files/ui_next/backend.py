@@ -42010,11 +42010,15 @@ def update_test_data_trending_project_workbook(
             )
             _td_emit_progress(progress_cb, failure_message)
             raise RuntimeError(failure_message)
-        _td_emit_progress(progress_cb, "Exporting implementation cache Excel mirror")
-        impl_xlsx_path = _sync_sqlite_excel_mirror(db_path, force=True)
-        if impl_xlsx_path is None:
-            raise RuntimeError(f"Failed to export implementation cache Excel mirror: {db_path}")
-        implementation_excel_path = str(impl_xlsx_path)
+        # The implementation cache Excel mirror is a debug-only copy of the project SQLite
+        # (nothing reads it back). It is opt-in here; the project's "Debug Excel Files"
+        # action generates it on demand.
+        if _env_truthy(os.environ.get("EIDAT_TD_PROJECT_UPDATE_DEBUG_EXCEL")):
+            _td_emit_progress(progress_cb, "Exporting implementation cache Excel mirror")
+            impl_xlsx_path = _sync_sqlite_excel_mirror(db_path, force=True)
+            if impl_xlsx_path is None:
+                raise RuntimeError(f"Failed to export implementation cache Excel mirror: {db_path}")
+            implementation_excel_path = str(impl_xlsx_path)
         if warning_summary:
             _td_emit_progress(progress_cb, warning_summary)
 
