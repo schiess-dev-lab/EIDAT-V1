@@ -650,6 +650,11 @@ def default_trend_auto_report_config() -> dict:
         "grading": {
             "zscore_pass_max": 2.0,
             "zscore_watch_max": 3.0,
+            # Screening tightness knob (not a sigma limit): the family band a serial is graded
+            # against is never treated as narrower than this % of the family's nominal value.
+            # Raise to loosen (fewer WATCH / REQUIRES EVAL on tightly grouped families),
+            # lower to tighten. 0 = grade on the raw family sigma only.
+            "tolerance_floor_pct": 1.5,
             "prepass": {
                 "enabled": True,
                 "scope": "base_condition_plot",
@@ -672,6 +677,9 @@ def default_trend_auto_report_config() -> dict:
             "max_findings": 12,
             "max_pages": 30,
             "metrics_stats": ["median"],
+            # Plot-metrics pages: one dot per sequence at each serial (plus a bar at that
+            # serial's mean across its sequences) instead of one aggregated point per serial.
+            "metrics_plot_sequences": True,
             "metadata_columns": "extended",
             "appendix_include_grade_matrix": True,
             "appendix_include_pass_details": True,
@@ -1336,6 +1344,7 @@ def _load_metric_series_for_selection(
     filter_state: Mapping[str, object] | None = None,
     parameter_context: Mapping[str, object] | None = None,
     raw_names: Sequence[object] | None = None,
+    metric_source: object = None,
 ) -> list[dict]:
     program_title, source_run_name = _selection_observation_filters(selection)
     selection_run_type_mode = _selection_single_run_type_mode(selection)
@@ -1366,7 +1375,12 @@ def _load_metric_series_for_selection(
     )
     aggregate_source_key = str(_tar_metric_source_aggregate(be) or "").strip().casefold()
 
-    for metric_source in _tar_metric_source_candidates(be, selection):
+    source_candidates = (
+        [metric_source]
+        if str(metric_source or "").strip()
+        else _tar_metric_source_candidates(be, selection)
+    )
+    for metric_source in source_candidates:
         rows: list[dict] = []
         seen_keys: set[tuple[str, str, str, str]] = set()
         for candidate_run in run_names:
@@ -8093,16 +8107,19 @@ def _tar_metric_series_for_pair(
     stat: str,
     *,
     filter_state_override: Mapping[str, object] | None = None,
+    metric_source: object = None,
 ) -> list[dict]:
     cache = ctx.setdefault("metric_series_cache", {})
     pair_id = str(pair_spec.get("pair_id") or "").strip()
     run_name = str(pair_spec.get("run") or "").strip()
     column_name = str(pair_spec.get("param") or "").strip()
+    source_key = str(metric_source or "").strip().casefold()
     key = (
         pair_id or run_name,
         column_name,
         str(stat or "").strip().lower(),
         json.dumps(_tar_clone_filter_state(filter_state_override), sort_keys=True) if filter_state_override is not None else "",
+        source_key,
     )
     if key in cache:
         cached = cache.get(key)
@@ -8113,7 +8130,7 @@ def _tar_metric_series_for_pair(
         filter_state_override=filter_state_override,
     )
     if condition_tokens is not None:
-        base_key = (pair_id or run_name, column_name, str(stat or "").strip().lower(), "__base_condition_rows__")
+        base_key = (pair_id or run_name, column_name, str(stat or "").strip().lower(), "__base_condition_rows__", source_key)
         if base_key in cache:
             base_rows = [dict(row) for row in (cache.get(base_key) or []) if isinstance(row, dict)]
         else:
@@ -8134,6 +8151,7 @@ def _tar_metric_series_for_pair(
                 filter_state=base_filter_state,
                 parameter_context=(ctx.get("parameter_context") if isinstance(ctx.get("parameter_context"), Mapping) else None),
                 raw_names=pair_spec.get("raw_params"),
+                metric_source=metric_source,
             )
             cache[base_key] = [dict(row) for row in loaded_base if isinstance(row, dict)]
             base_rows = [dict(row) for row in (cache.get(base_key) or []) if isinstance(row, dict)]
@@ -8153,6 +8171,7 @@ def _tar_metric_series_for_pair(
         filter_state=(filter_state_override if filter_state_override is not None else ctx["filter_state"]),
         parameter_context=(ctx.get("parameter_context") if isinstance(ctx.get("parameter_context"), Mapping) else None),
         raw_names=pair_spec.get("raw_params"),
+        metric_source=metric_source,
     )
     cache[key] = [dict(row) for row in loaded if isinstance(row, dict)]
     return [dict(row) for row in (cache.get(key) or []) if isinstance(row, dict)]
@@ -11921,6 +11940,18 @@ def _tar_build_target_excluded_pool_model(
     }
 
 
+_TAR_DEFAULT_TOLERANCE_FLOOR_PCT = 1.5
+
+
+def _tar_tolerance_floor_pct(report_cfg: Mapping[str, Any] | None) -> float:
+    """`grading.tolerance_floor_pct`: minimum grading band width as % of the family's nominal value."""
+    grading_cfg = (report_cfg or {}).get("grading") if isinstance(report_cfg, Mapping) else None
+    value = _safe_float((grading_cfg or {}).get("tolerance_floor_pct")) if isinstance(grading_cfg, Mapping) else None
+    if value is None or not math.isfinite(float(value)) or float(value) < 0.0:
+        return float(_TAR_DEFAULT_TOLERANCE_FLOOR_PCT)
+    return float(value)
+
+
 def _tar_effective_sigma_band(
     master_y: Sequence[object] | None,
     std_y: Sequence[object] | None,
@@ -12740,6 +12771,7 @@ def _tar_analyze_curve_groups(
     max_abs_thr: float | None,
     max_pct_thr: float | None,
     rms_pct_thr: float | None,
+    band_floor_pct: float = _TAR_DEFAULT_TOLERANCE_FLOOR_PCT,
 ) -> dict[str, Any]:
     specs = [dict(spec) for spec in (row_specs or []) if isinstance(spec, dict) and list(spec.get("series") or [])]
     for spec in specs:
@@ -13073,6 +13105,7 @@ def _tar_analyze_curve_groups(
                             list(pool_model.get("std_y") or []),
                             x_grid,
                             denom=float(pool_model.get("denom") or 1.0),
+                            band_floor_pct=float(band_floor_pct),
                         )
                         deviation_score = _safe_float((dev or {}).get("deviation_score"))
                         score_grade = _grade_from_z(float(deviation_score), z_pass, z_watch) if deviation_score is not None else "NO_DATA"
@@ -13351,6 +13384,7 @@ def _tar_analyze_curve_groups(
                         final_std_y,
                         x_grid,
                         denom=final_denom,
+                        band_floor_pct=float(band_floor_pct),
                     )
                     if dev is not None:
                         all_entries.append((spec, serial, dev, band_dev))
@@ -14063,6 +14097,7 @@ def _tar_prepare_base(
         max_abs_thr=max_abs_thr,
         max_pct_thr=max_pct_thr,
         rms_pct_thr=rms_pct_thr,
+        band_floor_pct=_tar_tolerance_floor_pct(report_cfg),
     )
 
     pair_specs = list(analysis.get("pair_specs") or [])
@@ -15180,6 +15215,10 @@ def _tar_render_metric_cohort_page(
     pair_by_id = ctx.get("pair_by_id") or {}
     hi_set = {str(serial or "").strip() for serial in (ctx.get("hi") or []) if str(serial or "").strip()}
 
+    report_opts = ((ctx.get("report_cfg") or {}).get("report") or {}) if isinstance(ctx.get("report_cfg"), Mapping) else {}
+    plot_sequences = bool(report_opts.get("metrics_plot_sequences", True)) if isinstance(report_opts, Mapping) else True
+    sequence_mean_drawn = False
+
     family_values: list[float] = []
     plotted: list[tuple[dict, list[tuple[float, float, str]], dict[str, Any]]] = []
     metric_rows_for_labels: list[dict[str, object]] = []
@@ -15187,12 +15226,34 @@ def _tar_render_metric_cohort_page(
         pair_spec = pair_by_id.get(str(pair_id or "").strip()) or {}
         if not pair_spec:
             continue
-        rows = _tar_metric_series_for_pair(
+        rows = []
+        if plot_sequences:
+            # One row per sequence (same source as the GUI's "View All Sequences").
+            rows = _tar_metric_series_for_pair(
+                ctx,
+                pair_spec,
+                metric_stat,
+                filter_state_override=filter_state_override,
+                metric_source=_tar_metric_source_all_sequences(ctx.get("be")),
+            )
+        aggregate_rows = _tar_metric_series_for_pair(
             ctx,
             pair_spec,
             metric_stat,
             filter_state_override=filter_state_override,
         )
+        if rows:
+            # Keep any serial that only exists in the aggregate cache.
+            sequence_serials = {
+                str(row.get("serial") or "").strip() for row in rows if isinstance(row, dict)
+            }
+            rows = list(rows) + [
+                row
+                for row in (aggregate_rows or [])
+                if isinstance(row, dict) and str(row.get("serial") or "").strip() not in sequence_serials
+            ]
+        else:
+            rows = aggregate_rows
         raw_points: list[tuple[str, float]] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -15261,6 +15322,27 @@ def _tar_render_metric_cohort_page(
                 label=label,
                 zorder=2.0,
             )
+        # Serials with several sequences at this condition: mark the mean of their dots.
+        values_by_serial: dict[str, list[float]] = {}
+        for _x_val, y_val, serial in points:
+            values_by_serial.setdefault(serial, []).append(float(y_val))
+        mean_points = [
+            (float(serial_index[serial]), float(statistics.mean(values)))
+            for serial, values in values_by_serial.items()
+            if len(values) > 1
+        ]
+        if mean_points:
+            ax.scatter(
+                [point[0] for point in mean_points],
+                [point[1] for point in mean_points],
+                s=260,
+                marker="_",
+                linewidths=2.2,
+                color=str(style.get("color") or "#2563eb"),
+                label=(None if sequence_mean_drawn else "Serial mean across sequences"),
+                zorder=4.0,
+            )
+            sequence_mean_drawn = True
         hi_points = [(x_val, y_val) for x_val, y_val, serial in points if serial in hi_set]
         if hi_points:
             ax.scatter(
@@ -15518,7 +15600,10 @@ def _tar_render_watch_curve_page(
     x_name = str(plot_payload.get("x_name") or "")
     x_grid = list(plot_payload.get("x_grid") or [])
     y_resampled_by_sn = dict(plot_payload.get("y_resampled_by_sn") or {})
-    watch_display_model = _tar_watch_curve_display_model(plot_payload)
+    watch_display_model = _tar_watch_curve_display_model(
+        plot_payload,
+        band_floor_pct=_tar_tolerance_floor_pct(ctx.get("report_cfg") if isinstance(ctx, Mapping) else None),
+    )
     master_y = list(watch_display_model.get("master_y") or [])
     effective_band_y = list(watch_display_model.get("effective_band_y") or [])
     run_condition_label = _tar_plot_run_condition_label(

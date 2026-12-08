@@ -18280,17 +18280,53 @@ class TestDataTrendDialog(QtWidgets.QDialog):
 
         return results, plot_view_stats, fit_error_text
 
+    PERF_HIGHLIGHT_COLORS: tuple[str, ...] = (
+        "#ef4444",  # red (primary highlight)
+        "#16a34a",  # green
+        "#2563eb",  # blue
+        "#f59e0b",  # orange
+        "#9333ea",  # purple
+        "#0891b2",  # cyan
+        "#db2777",  # pink
+        "#854d0e",  # brown
+    )
+    PERF_HIGHLIGHT_MARKERS: tuple[str, ...] = ("o", "s", "^", "D", "v", "P")
+
+    @classmethod
+    def _perf_highlight_styles(
+        cls,
+        primary_serial: object,
+        serials: Sequence[object] | None,
+    ) -> dict[str, tuple[str, str]]:
+        """Ordered {serial: (color, marker)} for highlighted serials; the primary serial is first (red)."""
+        ordered: list[str] = []
+        for value in [primary_serial, *list(serials or [])]:
+            sn = str(value or "").strip()
+            if sn and sn not in ordered:
+                ordered.append(sn)
+        colors = cls.PERF_HIGHLIGHT_COLORS
+        markers = cls.PERF_HIGHLIGHT_MARKERS
+        return {
+            sn: (colors[idx % len(colors)], markers[(idx // len(colors)) % len(markers)])
+            for idx, sn in enumerate(ordered)
+        }
+
     def _render_performance_result(
         self,
         ax,
         result: dict,
         *,
         highlight_serial: str = "",
+        highlight_serials: Sequence[object] | None = None,
         title_override: str = "",
         select_equation_row: bool = False,
     ) -> None:
         if not isinstance(result, dict):
             return
+        # `highlight_serial` is the primary highlight (red, point labels, its own fit/equation).
+        # `highlight_serials` are all highlighted serials; each gets its own colour + legend entry.
+        highlight_serial = str(highlight_serial or "").strip()
+        highlight_styles = self._perf_highlight_styles(highlight_serial, highlight_serials)
         plot_dimension = str(result.get("plot_dimension") or "2d").strip().lower()
         plot_method = self._perf_normalize_plot_method(result.get("performance_plot_method"))
         use_cached_condition_means = plot_method == "cached_condition_means"
@@ -18326,7 +18362,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
             for sn, pts in points_3d.items():
                 if not isinstance(pts, list) or not pts:
                     continue
-                if highlight_serial and sn == highlight_serial:
+                if sn in highlight_styles:
                     continue
                 x1s = [p[0] for p in pts]
                 x2s = [p[1] for p in pts]
@@ -18339,9 +18375,12 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                     continue
 
             hi_color = "#ef4444"
-            if highlight_serial and highlight_serial in points_3d:
-                pts = points_3d.get(highlight_serial) or []
-                if isinstance(pts, list) and pts:
+            highlighted_any = False
+            for hi_sn, (sn_color, sn_marker) in highlight_styles.items():
+                pts = points_3d.get(hi_sn) or []
+                if not isinstance(pts, list) or not pts:
+                    continue
+                try:
                     x1s = [p[0] for p in pts]
                     x2s = [p[1] for p in pts]
                     ys = [p[2] for p in pts]
@@ -18351,16 +18390,22 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                         ys,
                         s=28,
                         alpha=0.95,
-                        color=hi_color,
-                        label=_td_plot_serial_label(highlight_serial) or highlight_serial,
+                        color=sn_color,
+                        marker=sn_marker,
+                        label=_td_plot_serial_label(hi_sn) or hi_sn,
                     )
+                    highlighted_any = True
                     if not use_cached_condition_means and len(pts) >= 2:
-                        ax.plot(x1s, x2s, ys, linewidth=2.0, alpha=0.9, color=hi_color)
-                    for x1, x2, yv, lbl in pts:
-                        try:
-                            ax.text(x1, x2, yv, str(lbl), fontsize=7, alpha=0.8, color=hi_color)
-                        except Exception:
-                            pass
+                        ax.plot(x1s, x2s, ys, linewidth=2.0, alpha=0.9, color=sn_color)
+                except Exception:
+                    continue
+                if hi_sn != highlight_serial:
+                    continue
+                for x1, x2, yv, lbl in pts:
+                    try:
+                        ax.text(x1, x2, yv, str(lbl), fontsize=7, alpha=0.8, color=sn_color)
+                    except Exception:
+                        pass
 
             if isinstance(master_model, dict) and master_model.get("x1_grid") and master_model.get("x2_grid") and master_model.get("z_grid"):
                 try:
@@ -18402,7 +18447,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                     pass
 
             try:
-                if highlight_serial:
+                if highlight_serial or highlighted_any:
                     ax.legend(fontsize=8, loc="best")
             except Exception:
                 pass
@@ -18430,7 +18475,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
             for sn, pts in curves.items():
                 if not isinstance(pts, list) or not pts:
                     continue
-                if highlight_serial and sn == highlight_serial:
+                if sn in highlight_styles:
                     continue
                 xs = [p[0] for p in pts]
                 ys = [p[1] for p in pts]
@@ -18445,22 +18490,47 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                     continue
 
             hi_color = "#ef4444"
-            if highlight_serial and highlight_serial in curves:
-                pts = curves.get(highlight_serial) or []
-                if isinstance(pts, list) and pts:
+            highlighted_any = False
+            for hi_sn, (sn_color, sn_marker) in highlight_styles.items():
+                pts = curves.get(hi_sn) or []
+                if not isinstance(pts, list) or not pts:
+                    continue
+                try:
                     xs = [p[0] for p in pts]
                     ys = [p[1] for p in pts]
-                    serial_label = _td_plot_serial_label(highlight_serial) or highlight_serial
+                    serial_label = _td_plot_serial_label(hi_sn) or hi_sn
                     if use_cached_condition_means:
-                        ax.scatter(xs, ys, s=32, alpha=0.95, color=hi_color, label=serial_label)
-                    else:
-                        if len(pts) >= 2:
-                            ax.plot(xs, ys, marker="o", linewidth=2.4, alpha=0.98, color=hi_color, label=serial_label)
-                    for x, y, lbl in pts:
-                        try:
-                            ax.annotate(str(lbl), (x, y), textcoords="offset points", xytext=(4, 4), fontsize=7, alpha=0.8, color=hi_color)
-                        except Exception:
-                            pass
+                        ax.scatter(
+                            xs,
+                            ys,
+                            s=36,
+                            alpha=0.95,
+                            color=sn_color,
+                            marker=sn_marker,
+                            label=serial_label,
+                            zorder=3.0,
+                        )
+                        highlighted_any = True
+                    elif len(pts) >= 2:
+                        ax.plot(
+                            xs,
+                            ys,
+                            marker=sn_marker,
+                            linewidth=2.4,
+                            alpha=0.98,
+                            color=sn_color,
+                            label=serial_label,
+                        )
+                        highlighted_any = True
+                except Exception:
+                    continue
+                if hi_sn != highlight_serial:
+                    continue
+                for x, y, lbl in pts:
+                    try:
+                        ax.annotate(str(lbl), (x, y), textcoords="offset points", xytext=(4, 4), fontsize=7, alpha=0.8, color=sn_color)
+                    except Exception:
+                        pass
 
             if isinstance(master_model, dict) and master_model.get("xfit") and master_model.get("yfit"):
                 try:
@@ -18481,7 +18551,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
 
             ax.grid(True, alpha=0.25)
             try:
-                if highlight_serial:
+                if highlight_serial or highlighted_any:
                     ax.legend(fontsize=8, loc="best")
             except Exception:
                 pass
@@ -20658,7 +20728,13 @@ class TestDataTrendDialog(QtWidgets.QDialog):
         plot_dimension = str(r.get("plot_dimension") or "2d").strip().lower()
         self._ensure_main_axes(plot_dimension)
         hi_sn = str(getattr(self, "_highlight_sn", "") or "").strip()
-        self._render_performance_result(self._axes, r, highlight_serial=hi_sn, select_equation_row=True)
+        self._render_performance_result(
+            self._axes,
+            r,
+            highlight_serial=hi_sn,
+            highlight_serials=list(getattr(self, "_highlight_sns", None) or []),
+            select_equation_row=True,
+        )
         self._main_plot_legend_entries = self._apply_interactive_legend_policy(
             self._axes,
             overflow_button=getattr(self, "btn_plot_legend", None),
@@ -21151,6 +21227,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
             "performance_filter_mode": perf_filter_mode,
             "selected_control_period": control_period_filter,
             "highlight_serial": str(getattr(self, "_highlight_sn", "") or "").strip(),
+            "highlight_serials": [str(sn).strip() for sn in (getattr(self, "_highlight_sns", None) or []) if str(sn).strip()],
             "legend_highlight_labels": list(legend_highlight_labels),
         }
         self._update_plot_zoom_actions()
@@ -21314,6 +21391,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
             "performance_filter_mode": perf_filter_mode,
             "selected_control_period": control_period_filter,
             "highlight_serial": str(getattr(self, "_highlight_sn", "") or "").strip(),
+            "highlight_serials": [str(sn).strip() for sn in (getattr(self, "_highlight_sns", None) or []) if str(sn).strip()],
             "legend_highlight_labels": list(legend_highlight_labels),
         }
         self._update_plot_zoom_actions()
@@ -22164,6 +22242,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                     ax,
                     result,
                     highlight_serial=str(d.get("highlight_serial") or "").strip(),
+                    highlight_serials=(d.get("highlight_serials") if isinstance(d.get("highlight_serials"), list) else None),
                     title_override=str(d.get("name") or "").strip(),
                 )
 
@@ -23089,6 +23168,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 ax,
                 result,
                 highlight_serial=str(d.get("highlight_serial") or "").strip(),
+                highlight_serials=(d.get("highlight_serials") if isinstance(d.get("highlight_serials"), list) else None),
                 title_override=title_override or str(d.get("name") or "").strip(),
             )
 
@@ -24204,6 +24284,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 ax,
                 result,
                 highlight_serial=str(d.get("highlight_serial") or "").strip(),
+                highlight_serials=(d.get("highlight_serials") if isinstance(d.get("highlight_serials"), list) else None),
                 title_override=title_override or str(d.get("name") or "").strip(),
             )
 
@@ -24868,6 +24949,7 @@ class TestDataTrendDialog(QtWidgets.QDialog):
                 ax,
                 result,
                 highlight_serial=str(d.get("highlight_serial") or "").strip(),
+                highlight_serials=(d.get("highlight_serials") if isinstance(d.get("highlight_serials"), list) else None),
                 title_override=title_override
                 or self._performance_plot_title_text(
                     output=output,
@@ -26004,6 +26086,13 @@ class TestDataTrendDialog(QtWidgets.QDialog):
             highlight_serial = str(plot_definition.get("highlight_serial") or "").strip()
             if highlight_serial:
                 normalized_plot_definition["highlight_serial"] = highlight_serial
+            highlight_serials = [
+                str(sn).strip()
+                for sn in (plot_definition.get("highlight_serials") or [])
+                if str(sn).strip()
+            ] if isinstance(plot_definition.get("highlight_serials"), list) else []
+            if highlight_serials:
+                normalized_plot_definition["highlight_serials"] = highlight_serials
 
         raw_selection_ids: list[str] = []
         if isinstance(plot_definition.get("selection_ids"), list):

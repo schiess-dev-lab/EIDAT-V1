@@ -17,6 +17,7 @@
   "grading": {
     "zscore_pass_max": 2.0,
     "zscore_watch_max": 3.0,
+    "tolerance_floor_pct": 1.5,
     "prepass": {
       "enabled": true,
       "scope": "base_condition_plot",
@@ -39,6 +40,7 @@
     "max_findings": 12,
     "max_pages": 30,
     "metrics_stats": ["median"],
+    "metrics_plot_sequences": true,
     "metadata_columns": "extended",
     "appendix_include_grade_matrix": true,
     "appendix_include_pass_details": true,

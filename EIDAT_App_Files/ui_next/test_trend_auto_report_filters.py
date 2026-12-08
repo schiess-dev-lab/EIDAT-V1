@@ -2530,6 +2530,112 @@ class TestTrendAutoReportFilters(unittest.TestCase):
 
         self.assertEqual(axes.xticklabels, ["SN-001", "SN-002"])
 
+    def test_tolerance_floor_pct_loosens_or_tightens_band_grading(self) -> None:
+        # Tightly grouped family (sigma 0.1% of nominal); the serial sits 2% off the family mean.
+        master_y = [100.0] * 5
+        std_y = [0.1] * 5
+        y_curve = [102.0] * 5
+        x_grid = [0.0, 1.0, 2.0, 3.0, 4.0]
+
+        def _grade(floor_pct: float) -> str:
+            dev = tar._tar_compute_band_deviation(
+                y_curve, master_y, std_y, x_grid, denom=100.0, band_floor_pct=floor_pct
+            )
+            return tar._tar_combined_grade(
+                dev["deviation_score"], tar._tar_max_band_label(dev["max_band_deviation"])
+            )
+
+        self.assertEqual(_grade(0.0), "FAIL")  # raw sigma only: 20 sigma out
+        self.assertEqual(_grade(1.5), "WATCH")  # default floor: 2% / 1.5% = 1.33 bands
+        self.assertEqual(_grade(3.0), "PASS")  # loosened: 2% / 3% = 0.67 bands
+
+    def test_tolerance_floor_pct_config_parsing_and_default(self) -> None:
+        self.assertEqual(tar._tar_tolerance_floor_pct(None), 1.5)
+        self.assertEqual(tar._tar_tolerance_floor_pct({"grading": {}}), 1.5)
+        self.assertEqual(tar._tar_tolerance_floor_pct({"grading": {"tolerance_floor_pct": 4}}), 4.0)
+        self.assertEqual(tar._tar_tolerance_floor_pct({"grading": {"tolerance_floor_pct": 0}}), 0.0)
+        self.assertEqual(tar._tar_tolerance_floor_pct({"grading": {"tolerance_floor_pct": -2}}), 1.5)
+        self.assertEqual(tar._tar_tolerance_floor_pct({"grading": {"tolerance_floor_pct": "abc"}}), 1.5)
+        defaults = tar.default_trend_auto_report_config()
+        self.assertEqual(defaults["grading"]["tolerance_floor_pct"], 1.5)
+        self.assertTrue(defaults["report"]["metrics_plot_sequences"])
+
+    def _render_sequence_metric_page(self, *, plot_sequences: bool):
+        from matplotlib.figure import Figure
+
+        fig = Figure()
+        ax = fig.add_subplot(111)
+        requested_sources: list[str] = []
+
+        def _fake_rows(_ctx, _pair_spec, _stat, *, filter_state_override=None, metric_source=None):
+            requested_sources.append(str(metric_source or ""))
+            if str(metric_source or "") == "all_sequences":
+                return [
+                    {"serial": "SN-001", "value_num": 1.0, "source_run_name": "Seq-1"},
+                    {"serial": "SN-001", "value_num": 2.0, "source_run_name": "Seq-2"},
+                    {"serial": "SN-001", "value_num": 6.0, "source_run_name": "Seq-3"},
+                ]
+            return [
+                {"serial": "SN-001", "value_num": 3.0},
+                {"serial": "SN-002", "value_num": 4.0},
+            ]
+
+        ctx = {
+            "print_ctx": tar.PrintContext(
+                printed_at="2026-04-12 09:00 MDT",
+                printed_timezone="MDT",
+                report_title="Report",
+                report_subtitle="Certification",
+            ),
+            "all_serials": ["SN-001", "SN-002"],
+            "hi": [],
+            "colors": ["#ef4444", "#2563eb"],
+            "meta_by_sn": {"SN-001": {"program_title": "Program A"}, "SN-002": {"program_title": "Program A"}},
+            "pair_by_id": {"pair-1": {"pair_id": "pair-1", "selection_label": "250 psia", "run_title": "250 psia"}},
+            "report_cfg": {"report": {"metrics_plot_sequences": plot_sequences}},
+        }
+        cohort_spec = {
+            "cohort_id": "c1",
+            "param": "Pressure",
+            "units": "psi",
+            "x_name": "Time",
+            "member_pair_ids": ["pair-1"],
+        }
+        with mock.patch.object(tar, "_create_landscape_plot_page", return_value=(fig, ax)), mock.patch.object(
+            tar, "_tar_metric_series_for_pair", side_effect=_fake_rows
+        ), mock.patch.object(tar, "_tar_metric_map_for_pair", return_value={}):
+            spec = tar._tar_render_metric_cohort_page(
+                ctx,
+                _FakePlotPdf(),
+                cohort_spec=cohort_spec,
+                metric_stat="mean",
+                page_number=1,
+                section_title="Metrics",
+                section_key="run_condition_plot_metrics",
+                grade_map_by_pair_serial={},
+                family_mean_label="Pooled family mean",
+            )
+        self.assertIsNotNone(spec)
+        return ax, requested_sources
+
+    def test_render_metric_cohort_page_plots_each_sequence_with_serial_mean(self) -> None:
+        ax, requested_sources = self._render_sequence_metric_page(plot_sequences=True)
+        self.assertIn("all_sequences", requested_sources)
+        dots, mean_bar = ax.collections[0], ax.collections[1]
+        dot_xy = sorted((round(float(x), 3), float(y)) for x, y in dots.get_offsets())
+        # SN-001: three sequence dots clustered around x=0; SN-002 kept from the aggregate cache.
+        self.assertEqual([y for _x, y in dot_xy], [1.0, 2.0, 6.0, 4.0])
+        self.assertTrue(all(abs(x) < 0.5 for x, _y in dot_xy[:3]))
+        self.assertEqual(dot_xy[3][0], 1.0)
+        self.assertEqual([tuple(map(float, xy)) for xy in mean_bar.get_offsets()], [(0.0, 3.0)])
+        self.assertEqual(mean_bar.get_label(), "Serial mean across sequences")
+
+    def test_render_metric_cohort_page_can_disable_sequence_plotting(self) -> None:
+        ax, requested_sources = self._render_sequence_metric_page(plot_sequences=False)
+        self.assertNotIn("all_sequences", requested_sources)
+        self.assertEqual(len(ax.collections), 1)
+        self.assertEqual(sorted(float(y) for _x, y in ax.collections[0].get_offsets()), [3.0, 4.0])
+
     def test_render_metric_cohort_page_uses_scatter_only_and_supports_both_metric_sections(self) -> None:
         fake_plt = _FakePyplot()
         fake_matplotlib = SimpleNamespace(pyplot=fake_plt)
@@ -2608,7 +2714,7 @@ class TestTrendAutoReportFilters(unittest.TestCase):
                 return {"SN-001": 10.0, "SN-002": 12.0, "SN-003": 14.0}
             return {"SN-001": 11.0, "SN-002": 13.0, "SN-003": 15.0}
 
-        def _fake_metric_rows(_ctx: object, pair_spec: object, _stat: str, *, filter_state_override: object = None) -> list[dict[str, object]]:
+        def _fake_metric_rows(_ctx: object, pair_spec: object, _stat: str, *, filter_state_override: object = None, metric_source: object = None) -> list[dict[str, object]]:
             pair_id = str((pair_spec or {}).get("pair_id") or "")
             values = (
                 [

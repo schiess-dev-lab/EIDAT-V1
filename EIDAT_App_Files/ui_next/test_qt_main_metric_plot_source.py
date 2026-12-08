@@ -670,6 +670,51 @@ class TestQtMainMetricPlotSource(unittest.TestCase):
             if tmpdir:
                 shutil.rmtree(str(tmpdir), ignore_errors=True)
 
+    def test_render_performance_result_colors_each_highlighted_serial_with_legend(self) -> None:
+        from matplotlib.colors import to_hex
+        from matplotlib.figure import Figure
+
+        window = self._make_window()
+        try:
+            ax = Figure().add_subplot(111)
+            result = {
+                "plot_dimension": "2d",
+                "performance_plot_method": "cached_condition_means",
+                "stat_label": "mean",
+                "x_target": "Pressure",
+                "y_target": "Thrust",
+                "curves": {
+                    "SN-001": [(1.0, 10.0, "A"), (2.0, 20.0, "B")],
+                    "SN-002": [(1.0, 11.0, "A"), (2.0, 21.0, "B")],
+                    "SN-003": [(1.0, 12.0, "A"), (2.0, 22.0, "B")],
+                    "SN-004": [(1.0, 13.0, "A"), (2.0, 23.0, "B")],
+                },
+            }
+            window._render_performance_result(
+                ax,
+                result,
+                highlight_serial="SN-002",
+                highlight_serials=["SN-002", "SN-003", "SN-004", "SN-MISSING"],
+                title_override="Perf",
+            )
+            handles, labels = ax.get_legend_handles_labels()
+            self.assertEqual(labels, ["SN-002", "SN-003", "SN-004"])
+            colors = [to_hex(handle.get_facecolor()[0]) for handle in handles]
+            self.assertEqual(colors, ["#ef4444", "#16a34a", "#2563eb"])
+            self.assertIsNotNone(ax.get_legend())
+            # Non-highlighted serials stay in the grey background layer (no legend entry).
+            self.assertEqual(len(ax.collections), 4)
+
+            # Without highlights nothing is coloured and no legend is drawn.
+            window._render_performance_result(ax, result, title_override="Perf")
+            self.assertEqual(ax.get_legend_handles_labels()[1], [])
+            self.assertIsNone(ax.get_legend())
+        finally:
+            window.close()
+            tmpdir = getattr(window, "_test_tmpdir", "")
+            if tmpdir:
+                shutil.rmtree(str(tmpdir), ignore_errors=True)
+
     def test_open_selected_auto_plot_restores_metric_source(self) -> None:
         window = self._make_window()
         try:
